@@ -1,0 +1,6 @@
+[workspace]
+# name = "astralis"
+# version = "0.1.0"
+# edition = "2021"
+members = ["core", "app", "ui"]
+resolver = "2"

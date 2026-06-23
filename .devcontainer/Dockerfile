@@ -11,7 +11,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         sudo findutils binutils pkg-config bash-completion \
         gcc tar wget make curl openssh-client locales \
-        bash git gnupg2 ca-certificates vim \
+        bash git gnupg2 ca-certificates vim tree \
+        libx11-dev libgl1-mesa-dev libxcb1-dev libxrandr-dev \
+        libxi-dev libxinerama-dev libxcursor-dev x11-apps libxkbcommon-x11-dev\
     && rm -rf /var/lib/apt/lists/*
 
 RUN umask 0002

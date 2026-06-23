@@ -4,4 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+core = { path = "../core" }
 app = { path = "../app" }
+eframe = "0.33.3"
+rfd = "0.17.2"

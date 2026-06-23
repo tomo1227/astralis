@@ -3,8 +3,12 @@
     "service": "devcontainer",
     "remoteUser": "vscode",
     "workspaceFolder": "/workspace",
-    "dockerComposeFile": ["./compose.yml"],
-    "forwardPorts": [8000],
+    "dockerComposeFile": [
+        "./compose.yml"
+    ],
+    "forwardPorts": [
+        8000
+    ],
     "postCreateCommand": "sh .devcontainer/scripts/post_create.sh",
     "postStartCommand": "sh .devcontainer/scripts/post_start.sh ${containerWorkspaceFolder}",
     "customizations": {
@@ -20,7 +24,11 @@
                 },
                 "rust-analyzer.checkOnSave": true,
                 "rust-analyzer.check.command": "clippy",
-                "rust-analyzer.check.extraArgs": ["--", "-A", "clippy::needless_return"]
+                "rust-analyzer.check.extraArgs": [
+                    "--",
+                    "-A",
+                    "clippy::needless_return"
+                ]
             },
             "extensions": [
                 // Rust関連

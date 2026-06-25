@@ -34,6 +34,10 @@ RUN echo "ja_JP.UTF-8 UTF-8" > /etc/locale.gen \
 ENV LANG=ja_JP.UTF-8
 ENV LC_ALL=ja_JP.UTF-8
 
+RUN rustup toolchain install 1.93.1
+RUN rustup default 1.93.1
+RUN rustup component add clippy
+
 WORKDIR /workspace
 USER $USERNAME
 

@@ -1,0 +1,310 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use clap::{Parser, ValueEnum};
+use detection_ground::detect_ground_mask_multi_with_max_dimension;
+use image::ImageReader;
+use star_stack::{
+    composite_sky_and_ground, detect_stars_for_stack, estimate_frame_metrics,
+    estimate_similarity_from_reference_stars, stack_images_average, stack_images_max,
+    stack_images_median_approx, stack_images_percentile_mix, stack_images_sigma_clip,
+    stack_images_sigma_clip_mean, stack_images_trimmed_mean, stack_images_weighted_mean,
+    SimilarityTransform, StackConfig,
+};
+
+#[derive(Clone, Debug, ValueEnum)]
+enum StackMode {
+    Average,
+    SigmaClip,
+    Mean,
+    Median,
+    Max,
+    Percentile,
+    SigmaClipMean,
+    WeightedMean,
+}
+
+#[derive(Clone, Debug, ValueEnum)]
+enum ReferenceMode {
+    First,
+    Median,
+}
+
+#[derive(Parser, Debug)]
+#[command(name = "star-stack")]
+#[command(about = "Star-based image stacking using star-detection results")]
+struct Args {
+    #[arg(help = "Input directory containing images")]
+    input_dir: String,
+
+    #[arg(help = "Output composited image path")]
+    output: String,
+
+    #[arg(long, default_value_t = 1536)]
+    max_dimension: u32,
+
+    #[arg(long, default_value_t = 1.0)]
+    sigma_small: f32,
+
+    #[arg(long, default_value_t = 2.2)]
+    sigma_large: f32,
+
+    #[arg(long, default_value_t = 0.03)]
+    threshold: f32,
+
+    #[arg(long, default_value_t = 4)]
+    min_distance: u32,
+
+    #[arg(long, default_value_t = 24.0)]
+    max_match_distance: f32,
+
+    #[arg(long, default_value_t = 10)]
+    max_images: usize,
+
+    #[arg(long, default_value_t = 14)]
+    search_radius: u32,
+
+    #[arg(long, default_value_t = 0.15)]
+    match_min_peak: f32,
+
+    #[arg(long, default_value_t = 2.5)]
+    sigma_clip_k: f32,
+
+    #[arg(long, default_value_t = 2)]
+    sigma_clip_iters: u32,
+
+    #[arg(long, default_value_t = 0.1)]
+    trim_ratio: f32,
+
+    #[arg(long, default_value_t = 0.5)]
+    middle_ratio: f32,
+
+    #[arg(long, default_value_t = 0.9)]
+    percentile_p: f32,
+
+    #[arg(long, default_value_t = 2.5)]
+    sigma_score_k: f32,
+
+    #[arg(long, default_value_t = 2.0)]
+    weight_beta: f32,
+
+    #[arg(long, default_value_t = 0.5)]
+    weight_gamma: f32,
+
+    #[arg(long, value_enum, default_value_t = StackMode::SigmaClip)]
+    stack_mode: StackMode,
+
+    #[arg(long, value_enum, default_value_t = StackMode::Mean)]
+    ground_stack_mode: StackMode,
+
+    #[arg(long, value_enum, default_value_t = ReferenceMode::First)]
+    reference_mode: ReferenceMode,
+
+    #[arg(long, default_value_t = 5)]
+    ground_feather: u32,
+
+    #[arg(long, help = "Optional path to save detected ground mask")]
+    save_ground_mask: Option<String>,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+
+    if args.sigma_small >= args.sigma_large {
+        return Err("sigma_small must be less than sigma_large".into());
+    }
+
+    let paths = collect_images(&args.input_dir, args.max_images)?;
+    if paths.len() < 2 {
+        return Err("Need at least 2 images for stacking".into());
+    }
+
+    let mut images = Vec::with_capacity(paths.len());
+    for p in &paths {
+        let img = ImageReader::open(p)?.decode()?;
+        images.push(img);
+    }
+
+    let w = images[0].width();
+    let h = images[0].height();
+    if images.iter().any(|img| img.width() != w || img.height() != h) {
+        return Err("All input images must have the same dimensions".into());
+    }
+
+    let cfg = StackConfig {
+        max_dimension: Some(args.max_dimension),
+        sigma_small: args.sigma_small,
+        sigma_large: args.sigma_large,
+        threshold: args.threshold,
+        min_distance: args.min_distance,
+        max_match_distance: args.max_match_distance,
+    };
+
+    let reference_index = match args.reference_mode {
+        ReferenceMode::First => 0,
+        ReferenceMode::Median => images.len() / 2,
+    };
+
+    let reference_image = &images[reference_index];
+    let reference_stars = detect_stars_for_stack(reference_image, &cfg);
+    println!("[{}] {} reference stars", reference_index, reference_stars.len());
+
+    let mut transforms = vec![SimilarityTransform::identity(); images.len()];
+
+    let mut prior = SimilarityTransform::identity();
+    for i in (reference_index + 1)..images.len() {
+        let img = &images[i];
+        let t = estimate_similarity_from_reference_stars(
+            reference_image,
+            img,
+            &reference_stars,
+            prior,
+            args.search_radius,
+            args.match_min_peak,
+        );
+        println!(
+            "[{}] transform a={:.6} b={:.6} tx={:.3} ty={:.3}",
+            i, t.a, t.b, t.tx, t.ty
+        );
+        transforms[i] = t;
+        prior = t;
+    }
+
+    prior = SimilarityTransform::identity();
+    for i in (0..reference_index).rev() {
+        let img = &images[i];
+        let t = estimate_similarity_from_reference_stars(
+            reference_image,
+            img,
+            &reference_stars,
+            prior,
+            args.search_radius,
+            args.match_min_peak,
+        );
+        println!(
+            "[{}] transform a={:.6} b={:.6} tx={:.3} ty={:.3}",
+            i, t.a, t.b, t.tx, t.ty
+        );
+        transforms[i] = t;
+        prior = t;
+    }
+
+    let metrics = estimate_frame_metrics(&images, &transforms, &reference_stars)
+        .ok_or("Failed to compute frame metrics")?;
+
+    let ground_transforms = vec![SimilarityTransform::identity(); images.len()];
+    let ground_metrics = estimate_frame_metrics(&images, &ground_transforms, &reference_stars)
+        .ok_or("Failed to compute ground frame metrics")?;
+
+    let ground_mask = detect_ground_mask_multi_with_max_dimension(&images, args.max_dimension);
+    if let Some(path) = &args.save_ground_mask {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        ground_mask.save(path)?;
+        println!("Saved ground mask to {}", path);
+    }
+
+    let sky_stack = match args.stack_mode {
+        StackMode::Average => stack_images_average(&images, &transforms),
+        StackMode::SigmaClip => {
+            stack_images_sigma_clip(&images, &transforms, args.sigma_clip_k, args.sigma_clip_iters)
+        }
+        StackMode::Mean => stack_images_trimmed_mean(&images, &transforms, &metrics, args.trim_ratio),
+        StackMode::Median => {
+            stack_images_median_approx(&images, &transforms, &metrics, args.middle_ratio)
+        }
+        StackMode::Max => stack_images_max(&images, &transforms),
+        StackMode::Percentile => {
+            stack_images_percentile_mix(
+                &images,
+                &transforms,
+                &metrics,
+                args.percentile_p,
+                args.trim_ratio,
+            )
+        }
+        StackMode::SigmaClipMean => {
+            stack_images_sigma_clip_mean(&images, &transforms, &metrics, args.sigma_score_k)
+        }
+        StackMode::WeightedMean => stack_images_weighted_mean(
+            &images,
+            &transforms,
+            &metrics,
+            args.weight_beta,
+            args.weight_gamma,
+        ),
+    }
+    .ok_or("Sky stacking failed due to inconsistent inputs/mode parameters")?;
+
+    let ground_stack = match args.ground_stack_mode {
+        StackMode::Average => stack_images_average(&images, &ground_transforms),
+        StackMode::SigmaClip => {
+            stack_images_sigma_clip(&images, &ground_transforms, args.sigma_clip_k, args.sigma_clip_iters)
+        }
+        StackMode::Mean => stack_images_trimmed_mean(&images, &ground_transforms, &ground_metrics, args.trim_ratio),
+        StackMode::Median => {
+            stack_images_median_approx(&images, &ground_transforms, &ground_metrics, args.middle_ratio)
+        }
+        StackMode::Max => stack_images_max(&images, &ground_transforms),
+        StackMode::Percentile => {
+            stack_images_percentile_mix(
+                &images,
+                &ground_transforms,
+                &ground_metrics,
+                args.percentile_p,
+                args.trim_ratio,
+            )
+        }
+        StackMode::SigmaClipMean => {
+            stack_images_sigma_clip_mean(&images, &ground_transforms, &ground_metrics, args.sigma_score_k)
+        }
+        StackMode::WeightedMean => stack_images_weighted_mean(
+            &images,
+            &ground_transforms,
+            &ground_metrics,
+            args.weight_beta,
+            args.weight_gamma,
+        ),
+    }
+    .ok_or("Ground stacking failed due to inconsistent inputs/mode parameters")?;
+
+    let stacked = composite_sky_and_ground(&sky_stack, &ground_stack, &ground_mask, args.ground_feather)
+        .ok_or("Failed compositing sky and ground")?;
+
+    if let Some(parent) = Path::new(&args.output).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    stacked.save(&args.output)?;
+    println!("Saved composite image to {}", args.output);
+
+    Ok(())
+}
+
+fn collect_images(dir: &str, max_images: usize) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let mut files = fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| {
+                    let e = e.to_ascii_lowercase();
+                    e == "jpg" || e == "jpeg" || e == "png"
+                })
+                .unwrap_or(false)
+        })
+        .collect::<Vec<PathBuf>>();
+
+    files.sort();
+    if max_images > 0 && files.len() > max_images {
+        files.truncate(max_images);
+    }
+
+    Ok(files)
+}

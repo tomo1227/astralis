@@ -2,5 +2,12 @@
 # name = "astralis"
 # version = "0.1.0"
 # edition = "2021"
-members = ["core", "app", "ui"]
+members = [
+    "core",
+    "app",
+    "ui",
+    "star-detection",
+    "star-stack",
+    "detection-ground",
+]
 resolver = "2"

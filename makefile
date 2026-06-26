@@ -44,4 +44,4 @@ ground_mask_multi_test:
 
 .PHONY: ss_composite_test
 ss_composite_test:
-	cargo run -p star-stack -- testdata tmp/stacked-composite.jpg --max-dimension 1024 --max-images 3 --stack-mode sigma-clip --ground-stack-mode mean --reference-mode median --save-ground-mask tmp/ground-mask.png
+	cargo run -p star-stack -- testdata tmp/stacked-composite.jpg --max-dimension 1536 --max-images 5 --stack-mode sigma-clip --ground-stack-mode mean --reference-mode median --save-ground-mask tmp/ground-mask.png

@@ -34,6 +34,7 @@ impl GrayImageF32 {
         (y * self.width + x) as usize
     }
 
+    // 指定された座標が画像の範囲外の場合、最も近い有効な座標にクランプして値を取得する
     fn get_clamped(&self, x: i32, y: i32) -> f32 {
         let cx = x.clamp(0, self.width as i32 - 1) as u32;
         let cy = y.clamp(0, self.height as i32 - 1) as u32;
@@ -52,6 +53,12 @@ pub fn detect_stars_dog(
     const PROMINENCE_FACTOR: f32 = 0.6;
     const LOCAL_STD_RADIUS: u32 = 3;
     const MIN_SNR: f32 = 2.8;
+    // 孤立点除去の半径
+    const ISOLATION_RADIUS: u32 = 28;
+    // 孤立点とみなすための最小近傍星数
+    const MIN_NEIGHBOR_STARS: usize = 3;
+    // フィルタが強すぎて星がほぼ消える場合に残す最小数
+    const MIN_FILTERED_KEEP: usize = 3;
 
     let blurred_small = gaussian_blur(img, sigma_small);
     let blurred_large = gaussian_blur(img, sigma_large);
@@ -61,37 +68,47 @@ pub fn detect_stars_dog(
         .zip(blurred_large.iter())
         .map(|(s, l)| s - l)
         .collect::<Vec<f32>>();
+
+    // DoG画像の各画素について、周辺の局所標準偏差(ノイズ量)を前計算しておく
     let local_std = local_std_map(&dog, img.width, img.height, LOCAL_STD_RADIUS);
 
+    // 条件を満たした星候補を一時的に貯める
     let mut candidates = Vec::new();
 
+    // 3x3近傍を使うため、画像が小さすぎる場合は検出不能として空で返す
     if img.width < 3 || img.height < 3 {
         return candidates;
     }
 
+    // 境界1pxを除いた内部画素を走査
     for y in 1..(img.height - 1) {
         for x in 1..(img.width - 1) {
             let idx = (y * img.width + x) as usize;
             let value = dog[idx];
 
+            // DoGの値がしきい値未満なら候補外
             if value < threshold {
                 continue;
             }
 
+            // 局所標準偏差で正規化したSNRを計算（ゼロ割防止で微小値を加算）
             let idx = (y * img.width + x) as usize;
             let snr = value / (local_std[idx] + 1e-6);
             if snr < MIN_SNR {
                 continue;
             }
 
+            // 線状エッジ上の反応を除去（角/点状ピークを優先）
             if !passes_edge_rejection(&dog, img.width, x, y, EDGE_RATIO_MAX) {
                 continue;
             }
 
+            // 周囲8近傍平均との差（prominence）が小さい弱いピークを除外
             if local_prominence(&dog, img.width, x, y) < threshold * PROMINENCE_FACTOR {
                 continue;
             }
 
+            // 3x3近傍で厳密な局所最大かを確認
             let mut is_local_max = true;
             for ny in (y - 1)..=(y + 1) {
                 for nx in (x - 1)..=(x + 1) {
@@ -110,6 +127,7 @@ pub fn detect_stars_dog(
                 }
             }
 
+            // 条件を全通過した点を候補として追加
             if is_local_max {
                 candidates.push(StarDetection {
                     x,
@@ -120,7 +138,18 @@ pub fn detect_stars_dog(
         }
     }
 
-    non_maximum_suppression(candidates, min_distance)
+    // 候補同士が近すぎる場合は応答の強い方を残す（NMS）
+    let selected = non_maximum_suppression(candidates, min_distance);
+
+    // 孤立点を誤検知として除外する（周辺に一定数の星候補がある点を優先）
+    let filtered = filter_isolated_detections(selected.clone(), ISOLATION_RADIUS, MIN_NEIGHBOR_STARS);
+
+    // フィルタが強すぎて星がほぼ消える場合はNMS結果を採用する
+    if filtered.len() >= MIN_FILTERED_KEEP {
+        filtered
+    } else {
+        selected
+    }
 }
 
 fn local_std_map(data: &[f32], width: u32, height: u32, radius: u32) -> Vec<f32> {
@@ -301,6 +330,7 @@ fn gaussian_kernel_1d(sigma: f32) -> Vec<f32> {
 
     for i in -radius..=radius {
         let x = i as f32;
+        // ガウス関数
         let v = (-x * x / (2.0 * sigma * sigma)).exp();
         kernel.push(v);
         norm += v;
@@ -335,6 +365,44 @@ fn non_maximum_suppression(mut candidates: Vec<StarDetection>, min_distance: u32
     }
 
     selected
+}
+
+fn filter_isolated_detections(
+    detections: Vec<StarDetection>,
+    radius: u32,
+    min_neighbors: usize,
+) -> Vec<StarDetection> {
+    if detections.is_empty() || min_neighbors == 0 {
+        return detections;
+    }
+
+    let r2 = (radius as i64) * (radius as i64);
+    let mut keep = vec![false; detections.len()];
+
+    for i in 0..detections.len() {
+        let mut neighbors = 0usize;
+        for j in 0..detections.len() {
+            if i == j {
+                continue;
+            }
+
+            let dx = detections[i].x as i64 - detections[j].x as i64;
+            let dy = detections[i].y as i64 - detections[j].y as i64;
+            if dx * dx + dy * dy <= r2 {
+                neighbors += 1;
+                if neighbors >= min_neighbors {
+                    keep[i] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    detections
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, d)| if keep[i] { Some(d) } else { None })
+        .collect()
 }
 
 #[cfg(test)]

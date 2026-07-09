@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
-use detection_ground::detect_ground_mask_multi_with_max_dimension;
+use detection_ground::detect_ground_mask_with_max_dimension;
 use image::ImageReader;
 use star_stack::{
     composite_sky_and_ground, detect_stars_for_stack, estimate_frame_metrics,
@@ -196,7 +196,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ground_metrics = estimate_frame_metrics(&images, &ground_transforms, &reference_stars)
         .ok_or("Failed to compute ground frame metrics")?;
 
-    let ground_mask = detect_ground_mask_multi_with_max_dimension(&images, args.max_dimension);
+    let ground_mask = detect_ground_mask_with_max_dimension(reference_image, args.max_dimension);
     if let Some(path) = &args.save_ground_mask {
         if let Some(parent) = Path::new(path).parent() {
             if !parent.as_os_str().is_empty() {

@@ -24,7 +24,7 @@ log:
 
 .PHONY: sd_test
 sd_test:
-	cargo run -p star-detection -- testdata/aaa.jpg tmp/aaa.jpg --max-dimension 1536
+	cargo run -p star-detection -- testdata/aaa.jpg tmp/aaa.jpg --max-dimension 36
 
 .PHONY: ss_test
 ss_test:
@@ -32,7 +32,7 @@ ss_test:
 
 .PHONY: dg_test
 dg_test:
-	cargo run -p detection-ground -- testdata/aaa.jpg tmp/ground-mask-aaa.png
+	cargo run -p detection-ground -- testdata/aaa.jpg tmp/ground-mask-aaa.png --analysis-max-dimension 2000
 
 .PHONY: ground_mask_test
 ground_mask_test:

@@ -30,6 +30,10 @@ sd_test:
 ss_test:
 	cargo run -p star-stack -- testdata/stack tmp/stacked-testdata.jpg --reference-image testdata/stack/img1.jpg --reference-stars tmp/stars.json --max-dimension 1536 --save-ground-mask tmp/gorund.png --max-images 5 --stack-mode sigma-clip
 
+.PHONY: ss_test_fast
+ss_test_fast:
+	cargo run -p star-stack -- testdata/stack tmp/stacked-testdata.jpg --reference-image testdata/stack/img1.jpg --reference-stars tmp/stars.json --max-dimension 1536 --save-ground-mask tmp/gorund.png --max-images 5 --stack-mode sigma-clip --search-radius 8 --match-min-peak 0.2
+
 .PHONY: dg_test
 dg_test:
 	cargo run -p detection-ground -- testdata/aaa.jpg tmp/ground-mask-aaa.png --analysis-max-dimension 2000

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use image::{image_dimensions, DynamicImage, GrayImage, ImageReader, Rgb, RgbImage};
+use image::{image_dimensions, GrayImage, ImageReader, Rgb, RgbImage};
+use rayon::prelude::*;
 use star_detection::StarDetection;
 
 #[derive(Debug, Clone, Copy)]
@@ -341,69 +342,72 @@ pub fn stack_images_sigma_clip(
 
     let (width, height) = validate_image_dimensions(paths)?;
     let mut out = RgbImage::new(width, height);
+    let images = load_rgb_images(paths)?;
+    let warp_maps = transforms
+        .iter()
+        .map(|t| build_warp_map(width, height, *t))
+        .collect::<Vec<_>>();
+    let image_buffers = images
+        .iter()
+        .map(|img| img.as_raw().as_slice())
+        .collect::<Vec<_>>();
+    let stride = (width as usize) * 3;
 
     let n_pix = (width * height) as usize;
     let mut mean = vec![[0.0_f32; 3]; n_pix];
     let mut std = vec![[0.0_f32; 3]; n_pix];
     let passes = iterations.max(1);
-    // 反復ごとに全フレームを読み直して統計を更新し、全フレーム保持を避ける。
+
+    // 反復ごとにシグマクリップ判定を更新する。画像ロードと座標変換は事前計算済み。
     for pass in 0..passes {
-        let mut sum = vec![[0.0_f32; 3]; n_pix];
-        let mut sum2 = vec![[0.0_f32; 3]; n_pix];
-        let mut cnt = vec![[0_u16; 3]; n_pix];
-        println!("aaa");
-        for (path, t) in paths.iter().zip(transforms.iter()) {
-            let rgb = open_rgb_image(path)?;
-            let det = t.a * t.a + t.b * t.b;
-            if det <= 1e-8 {
-                continue;
-            }
-            for y in 0..height {
-                for x in 0..width {
-                    let vx = x as f32 - t.tx;
-                    let vy = y as f32 - t.ty;
-                    let sx = (t.a * vx + t.b * vy) / det;
-                    let sy = (-t.b * vx + t.a * vy) / det;
+        mean.par_iter_mut()
+            .zip(std.par_iter_mut())
+            .enumerate()
+            .for_each(|(idx, (mean_px, std_px))| {
+                let prev_mean = *mean_px;
+                let prev_std = *std_px;
 
-                    let p = match sample_bilinear(&rgb, sx, sy) {
-                        Some(v) => v,
-                        None => continue,
-                    };
+                let mut sum = [0.0_f32; 3];
+                let mut sum2 = [0.0_f32; 3];
+                let mut cnt = [0_u16; 3];
 
-                    let idx = (y * width + x) as usize;
+                for frame_idx in 0..image_buffers.len() {
+                    let sample = warp_maps[frame_idx][idx];
+                    if !sample.valid {
+                        continue;
+                    }
+
+                    let p = sample_bilinear_from_warp(image_buffers[frame_idx], stride, &sample);
                     for c in 0..3 {
                         let keep = if pass == 0 {
                             true
                         } else {
-                            let s = std[idx][c];
-                            s <= 1e-6 || (p[c] - mean[idx][c]).abs() <= sigma_k * s
+                            let s = prev_std[c];
+                            s <= 1e-6 || (p[c] - prev_mean[c]).abs() <= sigma_k * s
                         };
 
                         if keep {
-                            sum[idx][c] += p[c];
-                            sum2[idx][c] += p[c] * p[c];
-                            cnt[idx][c] += 1;
+                            sum[c] += p[c];
+                            sum2[c] += p[c] * p[c];
+                            cnt[c] += 1;
                         }
                     }
                 }
-            }
-        }
-        println!("bbb");
-        for i in 0..n_pix {
-            for c in 0..3 {
-                if cnt[i][c] == 0 {
-                    mean[i][c] = 0.0;
-                    std[i][c] = 0.0;
-                    continue;
-                }
 
-                let n = cnt[i][c] as f32;
-                let m = sum[i][c] / n;
-                let var = (sum2[i][c] / n - m * m).max(0.0);
-                mean[i][c] = m;
-                std[i][c] = var.sqrt();
-            }
-        }
+                for c in 0..3 {
+                    if cnt[c] == 0 {
+                        mean_px[c] = 0.0;
+                        std_px[c] = 0.0;
+                        continue;
+                    }
+
+                    let n = cnt[c] as f32;
+                    let m = sum[c] / n;
+                    let var = (sum2[c] / n - m * m).max(0.0);
+                    mean_px[c] = m;
+                    std_px[c] = var.sqrt();
+                }
+            });
     }
 
     for y in 0..height {
@@ -420,9 +424,110 @@ pub fn stack_images_sigma_clip(
             );
         }
     }
-    println!("foo4");
 
     Some(out)
+}
+
+#[derive(Clone, Copy)]
+struct WarpSample {
+    x0: u32,
+    y0: u32,
+    fx: f32,
+    fy: f32,
+    valid: bool,
+}
+
+fn build_warp_map(width: u32, height: u32, t: SimilarityTransform) -> Vec<WarpSample> {
+    let n_pix = (width * height) as usize;
+    let invalid = WarpSample {
+        x0: 0,
+        y0: 0,
+        fx: 0.0,
+        fy: 0.0,
+        valid: false,
+    };
+
+    if width < 2 || height < 2 {
+        return vec![invalid; n_pix];
+    }
+
+    let det = t.a * t.a + t.b * t.b;
+    if det <= 1e-8 {
+        return vec![invalid; n_pix];
+    }
+
+    let inv_det = 1.0 / det;
+    let dsx_dx = t.a * inv_det;
+    let dsy_dx = -t.b * inv_det;
+    let dsx_dy = t.b * inv_det;
+    let dsy_dy = t.a * inv_det;
+
+    // x=0,y=0 での逆変換座標を起点にし、x/y 方向の増分だけで走査する。
+    let mut row_sx = (-t.a * t.tx - t.b * t.ty) * inv_det;
+    let mut row_sy = (t.b * t.tx - t.a * t.ty) * inv_det;
+
+    let max_x = (width - 1) as f32;
+    let max_y = (height - 1) as f32;
+    let mut map = vec![invalid; n_pix];
+
+    for y in 0..height {
+        let mut sx = row_sx;
+        let mut sy = row_sy;
+        for x in 0..width {
+            let idx = (y * width + x) as usize;
+            if sx >= 0.0 && sy >= 0.0 && sx < max_x && sy < max_y {
+                let x0 = sx.floor() as u32;
+                let y0 = sy.floor() as u32;
+                map[idx] = WarpSample {
+                    x0,
+                    y0,
+                    fx: sx - x0 as f32,
+                    fy: sy - y0 as f32,
+                    valid: true,
+                };
+            }
+
+            sx += dsx_dx;
+            sy += dsy_dx;
+        }
+
+        row_sx += dsx_dy;
+        row_sy += dsy_dy;
+    }
+
+    map
+}
+
+fn sample_bilinear_from_warp(raw: &[u8], stride: usize, sample: &WarpSample) -> [f32; 3] {
+    let x0 = sample.x0 as usize;
+    let y0 = sample.y0 as usize;
+    let fx = sample.fx;
+    let fy = sample.fy;
+
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+
+    let base = y0 * stride + x0 * 3;
+    let right = base + 3;
+    let down = base + stride;
+    let down_right = down + 3;
+
+    let mut out = [0.0_f32; 3];
+    for c in 0..3 {
+        let p00 = raw[base + c] as f32;
+        let p10 = raw[right + c] as f32;
+        let p01 = raw[down + c] as f32;
+        let p11 = raw[down_right + c] as f32;
+        out[c] = p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11;
+    }
+
+    out
+}
+
+fn load_rgb_images(paths: &[PathBuf]) -> Option<Vec<RgbImage>> {
+    paths.iter().map(open_rgb_image).collect()
 }
 
 /// 各フレームの全体輝度と星位置輝度から品質メトリクスを算出する。
@@ -725,34 +830,52 @@ pub fn composite_sky_and_ground(
 
 /// マスクを近傍平均して境界をなだらかにする。
 fn feather_mask(mask: &GrayImage, radius: u32) -> GrayImage {
-    let w = mask.width();
-    let h = mask.height();
-    let r = radius as i32;
+    let w = mask.width() as usize;
+    let h = mask.height() as usize;
+    let r = radius as usize;
 
-    // 半径内の単純平均でマスク境界をぼかす。
-    let mut out = GrayImage::new(w, h);
+    let mut integral = vec![0u32; (w + 1) * (h + 1)];
+
+    // 積分画像作成
     for y in 0..h {
+        let mut row_sum = 0u32;
+
         for x in 0..w {
-            let mut sum = 0_u32;
-            let mut n = 0_u32;
+            row_sum += mask.get_pixel(x as u32, y as u32)[0] as u32;
 
-            for yy in (y as i32 - r)..=(y as i32 + r) {
-                for xx in (x as i32 - r)..=(x as i32 + r) {
-                    if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
-                        continue;
-                    }
-                    sum += mask.get_pixel(xx as u32, yy as u32)[0] as u32;
-                    n += 1;
-                }
-            }
-
-            let v = if n == 0 { 0 } else { (sum / n) as u8 };
-            out.put_pixel(x, y, image::Luma([v]));
+            integral[(y + 1) * (w + 1) + x + 1] =
+                integral[y * (w + 1) + x + 1]
+                + row_sum;
         }
     }
+
+    let mut out = GrayImage::new(w as u32, h as u32);
+
+    for y in 0..h {
+        for x in 0..w {
+            let x0 = x.saturating_sub(r);
+            let y0 = y.saturating_sub(r);
+            let x1 = (x + r + 1).min(w);
+            let y1 = (y + r + 1).min(h);
+
+            let area = ((x1 - x0) * (y1 - y0)) as u32;
+
+            let sum =
+                integral[y1 * (w + 1) + x1]
+                - integral[y0 * (w + 1) + x1]
+                - integral[y1 * (w + 1) + x0]
+                + integral[y0 * (w + 1) + x0];
+
+            out.put_pixel(
+                x as u32,
+                y as u32,
+                image::Luma([(sum / area) as u8]),
+            );
+        }
+    }
+
     out
 }
-
 /// トリム率に基づき採用するフレームインデックスを返す。
 fn select_trimmed_indices(metrics: &[FrameMetrics], trim_ratio: f32) -> Option<Vec<usize>> {
     if metrics.is_empty() {
@@ -1134,7 +1257,7 @@ fn sample_bilinear(img: &RgbImage, x: f32, y: f32) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ImageBuffer, Rgb};
+    use image::{DynamicImage, ImageBuffer, Rgb};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]

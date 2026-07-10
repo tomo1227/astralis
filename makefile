@@ -32,7 +32,7 @@ ss_test:
 
 .PHONY: ss_test_fast
 ss_test_fast:
-	cargo run --release -p star-stack -- testdata/stack tmp/stacked-testdata.jpg --reference-image testdata/stack/img1.jpg --reference-stars tmp/stars.json --max-dimension 1536 --save-ground-mask tmp/gorund.png --max-images 5 --stack-mode sigma-clip
+	cargo run --release -p star-stack -- testdata/stack tmp/stacked-testdata.jpg --reference-image testdata/stack/img1.jpg --reference-stars tmp/stars.json --max-dimension 1536 --save-ground-mask tmp/gorund.png --max-images 10 --stack-mode sigma-clip
 
 .PHONY: dg_test
 dg_test:

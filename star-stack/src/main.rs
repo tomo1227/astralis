@@ -223,50 +223,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .ok_or("Sky stacking failed due to inconsistent inputs/mode parameters")?;
 
     // 地上は星合わせなしでスタックする。
-    // let ground_stack = match args.ground_stack_mode {
-    //     StackMode::Average => stack_images_average(&paths, &ground_transforms),
-    //     StackMode::SigmaClip => {
-    //         stack_images_sigma_clip(&paths, &ground_transforms, args.sigma_clip_k, args.sigma_clip_iters)
-    //     }
-    //     StackMode::Mean => stack_images_trimmed_mean(&paths, &ground_transforms, &ground_metrics, args.trim_ratio),
-    //     StackMode::Median => {
-    //         stack_images_median_approx(&paths, &ground_transforms, &ground_metrics, args.middle_ratio)
-    //     }
-    //     StackMode::Max => stack_images_max(&paths, &ground_transforms),
-    //     StackMode::Percentile => {
-    //         stack_images_percentile_mix(
-    //             &paths,
-    //             &ground_transforms,
-    //             &ground_metrics,
-    //             args.percentile_p,
-    //             args.trim_ratio,
-    //         )
-    //     }
-    //     StackMode::SigmaClipMean => {
-    //         stack_images_sigma_clip_mean(&paths, &ground_transforms, &ground_metrics, args.sigma_score_k)
-    //     }
-    //     StackMode::WeightedMean => stack_images_weighted_mean(
-    //         &paths,
-    //         &ground_transforms,
-    //         &ground_metrics,
-    //         args.weight_beta,
-    //         args.weight_gamma,
-    //     ),
-    // }
-    // .ok_or("Ground stacking failed due to inconsistent inputs/mode parameters")?;
+    let ground_stack = match args.ground_stack_mode {
+        StackMode::Average => stack_images_average(&paths, &ground_transforms),
+        StackMode::SigmaClip => {
+            stack_images_sigma_clip(&paths, &ground_transforms, args.sigma_clip_k, args.sigma_clip_iters)
+        }
+        StackMode::Mean => stack_images_trimmed_mean(&paths, &ground_transforms, &ground_metrics, args.trim_ratio),
+        StackMode::Median => {
+            stack_images_median_approx(&paths, &ground_transforms, &ground_metrics, args.middle_ratio)
+        }
+        StackMode::Max => stack_images_max(&paths, &ground_transforms),
+        StackMode::Percentile => {
+            stack_images_percentile_mix(
+                &paths,
+                &ground_transforms,
+                &ground_metrics,
+                args.percentile_p,
+                args.trim_ratio,
+            )
+        }
+        StackMode::SigmaClipMean => {
+            stack_images_sigma_clip_mean(&paths, &ground_transforms, &ground_metrics, args.sigma_score_k)
+        }
+        StackMode::WeightedMean => stack_images_weighted_mean(
+            &paths,
+            &ground_transforms,
+            &ground_metrics,
+            args.weight_beta,
+            args.weight_gamma,
+        ),
+    }
+    .ok_or("Ground stacking failed due to inconsistent inputs/mode parameters")?;
 
-    // // マスク境界をフェザーしつつ空と地上の結果を合成する。
-    // let stacked = composite_sky_and_ground(&sky_stack, &ground_stack, &ground_mask, args.ground_feather)
-    //     .ok_or("Failed compositing sky and ground")?;
+    // マスク境界をフェザーしつつ空と地上の結果を合成する。
+    let stacked = composite_sky_and_ground(&sky_stack, &ground_stack, &ground_mask, args.ground_feather)
+        .ok_or("Failed compositing sky and ground")?;
+    if let Some(parent) = Path::new(&args.output).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
 
-    // if let Some(parent) = Path::new(&args.output).parent() {
-    //     if !parent.as_os_str().is_empty() {
-    //         fs::create_dir_all(parent)?;
-    //     }
-    // }
-
-    // stacked.save(&args.output)?;
-    // println!("Saved composite image to {}", args.output);
+    stacked.save(&args.output)?;
+    println!("Saved composite image to {}", args.output);
 
     Ok(())
 }

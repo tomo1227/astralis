@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
 use detection_ground::detect_ground_mask_with_max_dimension;
-use image::ImageReader;
+use image::{image_dimensions, ImageReader};
 use serde::Deserialize;
 use star_stack::{
     composite_sky_and_ground, estimate_frame_metrics, estimate_similarity_from_reference_stars,
@@ -99,25 +99,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Need at least 2 images for stacking".into());
     }
 
-    let mut images = Vec::with_capacity(paths.len());
-    for p in &paths {
-        let img = ImageReader::open(p)?.decode()?;
-        images.push(img);
-    }
-
-    let w = images[0].width();
-    let h = images[0].height();
-    if images.iter().any(|img| img.width() != w || img.height() != h) {
-        return Err("All input images must have the same dimensions".into());
-    }
-
     let reference_index = find_reference_index(&paths, &args.reference_image)?;
 
-    let reference_image = &images[reference_index];
+    let (w, h) = image_dimensions(&paths[reference_index])?;
+    for p in &paths {
+        let (pw, ph) = image_dimensions(p)?;
+        if pw != w || ph != h {
+            return Err("All input images must have the same dimensions".into());
+        }
+    }
+
+    let (reference_width, reference_height) =
+    ImageReader::open(&paths[reference_index])?.into_dimensions()?;
+
     let reference_stars = load_reference_stars_json(
         &args.reference_stars,
-        reference_image.width(),
-        reference_image.height(),
+        reference_width,
+        reference_height,
     )?;
     println!(
         "[{}] {} reference stars",
@@ -126,14 +124,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // 選択した基準フレームに対する空側の位置合わせ変換を推定する。
-    let mut transforms = vec![SimilarityTransform::identity(); images.len()];
+    let mut transforms = vec![SimilarityTransform::identity(); paths.len()];
 
+    let reference_image = ImageReader::open(&paths[reference_index])?
+    .decode()?
+    .to_luma8();
     let mut prior = SimilarityTransform::identity();
-    for i in (reference_index + 1)..images.len() {
-        let img = &images[i];
+    for i in (reference_index + 1)..paths.len() {
+        let img = ImageReader::open(&paths[i])?
+        .decode()?
+        .to_luma8();
         let t = estimate_similarity_from_reference_stars(
-            reference_image,
-            img,
+            &reference_image,
+            &img,
             &reference_stars,
             prior,
             args.search_radius,
@@ -149,10 +152,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     prior = SimilarityTransform::identity();
     for i in (0..reference_index).rev() {
-        let img = &images[i];
+        let img = ImageReader::open(&paths[i])?.decode()?.to_luma8();
         let t = estimate_similarity_from_reference_stars(
-            reference_image,
-            img,
+            &reference_image,
+            &img,
             &reference_stars,
             prior,
             args.search_radius,
@@ -166,16 +169,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prior = t;
     }
 
-    let metrics = estimate_frame_metrics(&images, &transforms, &reference_stars)
+    let metrics = estimate_frame_metrics(&paths, &transforms, &reference_stars)
         .ok_or("Failed to compute frame metrics")?;
 
     // 地上スタックは恒等変換を使い、地上物の安定性を保つ。
-    let ground_transforms = vec![SimilarityTransform::identity(); images.len()];
-    let ground_metrics = estimate_frame_metrics(&images, &ground_transforms, &reference_stars)
+    let ground_transforms = vec![SimilarityTransform::identity(); paths.len()];
+    let ground_metrics = estimate_frame_metrics(&paths, &ground_transforms, &reference_stars)
         .ok_or("Failed to compute ground frame metrics")?;
 
     // 基準画像から空と地上を分離するマスクを作る。
-    let ground_mask = detect_ground_mask_with_max_dimension(reference_image, args.max_dimension);
+    let ground_mask = detect_ground_mask_with_max_dimension(&reference_image, args.max_dimension);
     if let Some(path) = &args.save_ground_mask {
         if let Some(parent) = Path::new(path).parent() {
             if !parent.as_os_str().is_empty() {
@@ -186,84 +189,84 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Saved ground mask to {}", path);
     }
 
-    // 空は星合わせ後にスタックする。
-    let sky_stack = match args.stack_mode {
-        StackMode::Average => stack_images_average(&images, &transforms),
-        StackMode::SigmaClip => {
-            stack_images_sigma_clip(&images, &transforms, args.sigma_clip_k, args.sigma_clip_iters)
-        }
-        StackMode::Mean => stack_images_trimmed_mean(&images, &transforms, &metrics, args.trim_ratio),
-        StackMode::Median => {
-            stack_images_median_approx(&images, &transforms, &metrics, args.middle_ratio)
-        }
-        StackMode::Max => stack_images_max(&images, &transforms),
-        StackMode::Percentile => {
-            stack_images_percentile_mix(
-                &images,
-                &transforms,
-                &metrics,
-                args.percentile_p,
-                args.trim_ratio,
-            )
-        }
-        StackMode::SigmaClipMean => {
-            stack_images_sigma_clip_mean(&images, &transforms, &metrics, args.sigma_score_k)
-        }
-        StackMode::WeightedMean => stack_images_weighted_mean(
-            &images,
-            &transforms,
-            &metrics,
-            args.weight_beta,
-            args.weight_gamma,
-        ),
-    }
-    .ok_or("Sky stacking failed due to inconsistent inputs/mode parameters")?;
+    // // 空は星合わせ後にスタックする。
+    // let sky_stack = match args.stack_mode {
+    //     StackMode::Average => stack_images_average(&paths, &transforms),
+    //     StackMode::SigmaClip => {
+    //         stack_images_sigma_clip(&paths, &transforms, args.sigma_clip_k, args.sigma_clip_iters)
+    //     }
+    //     StackMode::Mean => stack_images_trimmed_mean(&paths, &transforms, &metrics, args.trim_ratio),
+    //     StackMode::Median => {
+    //         stack_images_median_approx(&paths, &transforms, &metrics, args.middle_ratio)
+    //     }
+    //     StackMode::Max => stack_images_max(&paths, &transforms),
+    //     StackMode::Percentile => {
+    //         stack_images_percentile_mix(
+    //             &paths,
+    //             &transforms,
+    //             &metrics,
+    //             args.percentile_p,
+    //             args.trim_ratio,
+    //         )
+    //     }
+    //     StackMode::SigmaClipMean => {
+    //         stack_images_sigma_clip_mean(&paths, &transforms, &metrics, args.sigma_score_k)
+    //     }
+    //     StackMode::WeightedMean => stack_images_weighted_mean(
+    //         &paths,
+    //         &transforms,
+    //         &metrics,
+    //         args.weight_beta,
+    //         args.weight_gamma,
+    //     ),
+    // }
+    // .ok_or("Sky stacking failed due to inconsistent inputs/mode parameters")?;
 
-    // 地上は星合わせなしでスタックする。
-    let ground_stack = match args.ground_stack_mode {
-        StackMode::Average => stack_images_average(&images, &ground_transforms),
-        StackMode::SigmaClip => {
-            stack_images_sigma_clip(&images, &ground_transforms, args.sigma_clip_k, args.sigma_clip_iters)
-        }
-        StackMode::Mean => stack_images_trimmed_mean(&images, &ground_transforms, &ground_metrics, args.trim_ratio),
-        StackMode::Median => {
-            stack_images_median_approx(&images, &ground_transforms, &ground_metrics, args.middle_ratio)
-        }
-        StackMode::Max => stack_images_max(&images, &ground_transforms),
-        StackMode::Percentile => {
-            stack_images_percentile_mix(
-                &images,
-                &ground_transforms,
-                &ground_metrics,
-                args.percentile_p,
-                args.trim_ratio,
-            )
-        }
-        StackMode::SigmaClipMean => {
-            stack_images_sigma_clip_mean(&images, &ground_transforms, &ground_metrics, args.sigma_score_k)
-        }
-        StackMode::WeightedMean => stack_images_weighted_mean(
-            &images,
-            &ground_transforms,
-            &ground_metrics,
-            args.weight_beta,
-            args.weight_gamma,
-        ),
-    }
-    .ok_or("Ground stacking failed due to inconsistent inputs/mode parameters")?;
+    // // 地上は星合わせなしでスタックする。
+    // let ground_stack = match args.ground_stack_mode {
+    //     StackMode::Average => stack_images_average(&paths, &ground_transforms),
+    //     StackMode::SigmaClip => {
+    //         stack_images_sigma_clip(&paths, &ground_transforms, args.sigma_clip_k, args.sigma_clip_iters)
+    //     }
+    //     StackMode::Mean => stack_images_trimmed_mean(&paths, &ground_transforms, &ground_metrics, args.trim_ratio),
+    //     StackMode::Median => {
+    //         stack_images_median_approx(&paths, &ground_transforms, &ground_metrics, args.middle_ratio)
+    //     }
+    //     StackMode::Max => stack_images_max(&paths, &ground_transforms),
+    //     StackMode::Percentile => {
+    //         stack_images_percentile_mix(
+    //             &paths,
+    //             &ground_transforms,
+    //             &ground_metrics,
+    //             args.percentile_p,
+    //             args.trim_ratio,
+    //         )
+    //     }
+    //     StackMode::SigmaClipMean => {
+    //         stack_images_sigma_clip_mean(&paths, &ground_transforms, &ground_metrics, args.sigma_score_k)
+    //     }
+    //     StackMode::WeightedMean => stack_images_weighted_mean(
+    //         &paths,
+    //         &ground_transforms,
+    //         &ground_metrics,
+    //         args.weight_beta,
+    //         args.weight_gamma,
+    //     ),
+    // }
+    // .ok_or("Ground stacking failed due to inconsistent inputs/mode parameters")?;
 
-    // マスク境界をフェザーしつつ空と地上の結果を合成する。
-    let stacked = composite_sky_and_ground(&sky_stack, &ground_stack, &ground_mask, args.ground_feather)
-        .ok_or("Failed compositing sky and ground")?;
+    // // マスク境界をフェザーしつつ空と地上の結果を合成する。
+    // let stacked = composite_sky_and_ground(&sky_stack, &ground_stack, &ground_mask, args.ground_feather)
+    //     .ok_or("Failed compositing sky and ground")?;
 
-    if let Some(parent) = Path::new(&args.output).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
+    // if let Some(parent) = Path::new(&args.output).parent() {
+    //     if !parent.as_os_str().is_empty() {
+    //         fs::create_dir_all(parent)?;
+    //     }
+    // }
 
-    stacked.save(&args.output)?;
-    println!("Saved composite image to {}", args.output);
+    // stacked.save(&args.output)?;
+    // println!("Saved composite image to {}", args.output);
 
     Ok(())
 }

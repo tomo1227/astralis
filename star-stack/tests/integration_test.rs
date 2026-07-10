@@ -32,25 +32,27 @@ fn stacks_real_testdata_images() {
     let paths = test_paths(3);
     assert!(paths.len() >= 2, "need at least 2 test images");
 
-    let images = paths
-        .iter()
-        .map(|p| ImageReader::open(p).expect("open image").decode().expect("decode image"))
-        .collect::<Vec<_>>();
-
-    let reference = &images[0];
+    let reference = ImageReader::open(&paths[0])
+        .expect("open image")
+        .decode()
+        .expect("decode image");
     let reference_luma = reference.to_luma8();
     let reference_f32 = GrayImageF32::from_luma8(&reference_luma);
     let reference_stars = detect_stars_dog(&reference_f32, 1.0, 2.2, 0.02, 4);
     assert!(!reference_stars.is_empty(), "reference stars should not be empty");
 
-    let mut transforms = Vec::with_capacity(images.len());
+    let mut transforms = Vec::with_capacity(paths.len());
     transforms.push(SimilarityTransform::identity());
 
     let mut prior = SimilarityTransform::identity();
-    for img in images.iter().skip(1) {
+    for p in paths.iter().skip(1) {
+        let img = ImageReader::open(p)
+            .expect("open image")
+            .decode()
+            .expect("decode image");
         let t = estimate_similarity_from_reference_stars(
-            reference,
-            img,
+            &reference,
+            &img,
             &reference_stars,
             prior,
             12,
@@ -60,8 +62,7 @@ fn stacks_real_testdata_images() {
         prior = t;
     }
 
-    let out =
-        stack_images_sigma_clip(&images, &transforms, 2.5, 2).expect("stack should succeed");
-    assert_eq!(out.width(), images[0].width());
-    assert_eq!(out.height(), images[0].height());
+    let out = stack_images_sigma_clip(&paths, &transforms, 2.5, 2).expect("stack should succeed");
+    assert_eq!(out.width(), reference.width());
+    assert_eq!(out.height(), reference.height());
 }

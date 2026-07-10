@@ -1,4 +1,6 @@
-use image::{DynamicImage, GrayImage, Rgb, RgbImage};
+use std::path::PathBuf;
+
+use image::{image_dimensions, DynamicImage, GrayImage, ImageReader, Rgb, RgbImage};
 use star_detection::StarDetection;
 
 #[derive(Debug, Clone, Copy)]
@@ -29,8 +31,8 @@ pub struct FrameMetrics {
 
 /// 参照画像の星を基準に、現在画像への相似変換を反復推定する。
 pub fn estimate_similarity_from_reference_stars(
-    reference_image: &DynamicImage,
-    current_image: &DynamicImage,
+    reference_luma: &GrayImage,
+    current_luma: &GrayImage,
     reference_stars: &[StarDetection],
     initial: SimilarityTransform,
     search_radius: u32,
@@ -40,15 +42,15 @@ pub fn estimate_similarity_from_reference_stars(
         return initial;
     }
 
-    let ref_luma = reference_image.to_luma8();
-    let cur_luma = current_image.to_luma8();
+    let ref_luma = reference_luma;
+    let cur_luma = current_luma;
 
     let mut model = initial;
     // 参照星と輝度ピークの対応付けと再推定を数回反復して収束を狙う。
     for _ in 0..3 {
         let pairs = match_reference_stars_to_image(
-            &ref_luma,
-            &cur_luma,
+            ref_luma,
+            cur_luma,
             reference_stars,
             model,
             search_radius,
@@ -267,24 +269,19 @@ fn solve_similarity(pairs: &[(f32, f32, f32, f32)]) -> Option<SimilarityTransfor
 }
 
 /// 逆変換サンプリングを用いた単純平均スタックを行う。
-pub fn stack_images_average(images: &[DynamicImage], transforms: &[SimilarityTransform]) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() {
+pub fn stack_images_average(paths: &[PathBuf], transforms: &[SimilarityTransform]) -> Option<RgbImage> {
+    if paths.is_empty() || paths.len() != transforms.len() {
         return None;
     }
 
-    let width = images[0].width();
-    let height = images[0].height();
-
-    if images.iter().any(|img| img.width() != width || img.height() != height) {
-        return None;
-    }
+    let (width, height) = validate_image_dimensions(paths)?;
 
     let mut sum = vec![[0.0_f32; 3]; (width * height) as usize];
     let mut cnt = vec![0_u16; (width * height) as usize];
 
     // 各出力画素に対して逆変換サンプリングし、平均値を合成する。
-    for (img, t) in images.iter().zip(transforms.iter()) {
-        let rgb = img.to_rgb8();
+    for (path, t) in paths.iter().zip(transforms.iter()) {
+        let rgb = open_rgb_image(path)?;
         let det = t.a * t.a + t.b * t.b;
         if det <= 1e-8 {
             continue;
@@ -333,73 +330,94 @@ pub fn stack_images_average(images: &[DynamicImage], transforms: &[SimilarityTra
 
 /// 画素ごとにシグマクリップして外れ値を抑えた平均スタックを行う。
 pub fn stack_images_sigma_clip(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     sigma_k: f32,
     iterations: u32,
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() {
+    if paths.is_empty() || paths.len() != transforms.len() {
         return None;
     }
 
-    let width = images[0].width();
-    let height = images[0].height();
-
-    if images.iter().any(|img| img.width() != width || img.height() != height) {
-        return None;
-    }
-
-    let rgbs = images.iter().map(|img| img.to_rgb8()).collect::<Vec<_>>();
+    let (width, height) = validate_image_dimensions(paths)?;
     let mut out = RgbImage::new(width, height);
 
-    let mut rs = Vec::<f32>::with_capacity(images.len());
-    let mut gs = Vec::<f32>::with_capacity(images.len());
-    let mut bs = Vec::<f32>::with_capacity(images.len());
+    let n_pix = (width * height) as usize;
+    let mut mean = vec![[0.0_f32; 3]; n_pix];
+    let mut std = vec![[0.0_f32; 3]; n_pix];
+    let passes = iterations.max(1);
 
-    // 画素ごとにシグマクリップをかけ、飛行機軌跡や瞬間ノイズを抑える。
-    for y in 0..height {
-        for x in 0..width {
-            rs.clear();
-            gs.clear();
-            bs.clear();
+    // 反復ごとに全フレームを読み直して統計を更新し、全フレーム保持を避ける。
+    for pass in 0..passes {
+        let mut sum = vec![[0.0_f32; 3]; n_pix];
+        let mut sum2 = vec![[0.0_f32; 3]; n_pix];
+        let mut cnt = vec![[0_u16; 3]; n_pix];
 
-            for (rgb, t) in rgbs.iter().zip(transforms.iter()) {
-                let det = t.a * t.a + t.b * t.b;
-                if det <= 1e-8 {
-                    continue;
-                }
-
-                let vx = x as f32 - t.tx;
-                let vy = y as f32 - t.ty;
-                let sx = (t.a * vx + t.b * vy) / det;
-                let sy = (-t.b * vx + t.a * vy) / det;
-
-                let p = match sample_bilinear(rgb, sx, sy) {
-                    Some(v) => v,
-                    None => continue,
-                };
-
-                rs.push(p[0]);
-                gs.push(p[1]);
-                bs.push(p[2]);
-            }
-
-            if rs.is_empty() {
-                out.put_pixel(x, y, Rgb([0, 0, 0]));
+        for (path, t) in paths.iter().zip(transforms.iter()) {
+            let rgb = open_rgb_image(path)?;
+            let det = t.a * t.a + t.b * t.b;
+            if det <= 1e-8 {
                 continue;
             }
 
-            let r = sigma_clip_mean_inplace(&mut rs, sigma_k, iterations).unwrap_or(0.0);
-            let g = sigma_clip_mean_inplace(&mut gs, sigma_k, iterations).unwrap_or(0.0);
-            let b = sigma_clip_mean_inplace(&mut bs, sigma_k, iterations).unwrap_or(0.0);
+            for y in 0..height {
+                for x in 0..width {
+                    let vx = x as f32 - t.tx;
+                    let vy = y as f32 - t.ty;
+                    let sx = (t.a * vx + t.b * vy) / det;
+                    let sy = (-t.b * vx + t.a * vy) / det;
 
+                    let p = match sample_bilinear(&rgb, sx, sy) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+
+                    let idx = (y * width + x) as usize;
+                    for c in 0..3 {
+                        let keep = if pass == 0 {
+                            true
+                        } else {
+                            let s = std[idx][c];
+                            s <= 1e-6 || (p[c] - mean[idx][c]).abs() <= sigma_k * s
+                        };
+
+                        if keep {
+                            sum[idx][c] += p[c];
+                            sum2[idx][c] += p[c] * p[c];
+                            cnt[idx][c] += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        for i in 0..n_pix {
+            for c in 0..3 {
+                if cnt[i][c] == 0 {
+                    mean[i][c] = 0.0;
+                    std[i][c] = 0.0;
+                    continue;
+                }
+
+                let n = cnt[i][c] as f32;
+                let m = sum[i][c] / n;
+                let var = (sum2[i][c] / n - m * m).max(0.0);
+                mean[i][c] = m;
+                std[i][c] = var.sqrt();
+            }
+        }
+    }
+
+    for y in 0..height {
+        for x in 0..width {
+            let idx = (y * width + x) as usize;
             out.put_pixel(
                 x,
                 y,
                 Rgb([
-                    r.clamp(0.0, 255.0) as u8,
-                    g.clamp(0.0, 255.0) as u8,
-                    b.clamp(0.0, 255.0) as u8,
+                    mean[idx][0].clamp(0.0, 255.0) as u8,
+                    mean[idx][1].clamp(0.0, 255.0) as u8,
+                    mean[idx][2].clamp(0.0, 255.0) as u8,
                 ]),
             );
         }
@@ -410,27 +428,27 @@ pub fn stack_images_sigma_clip(
 
 /// 各フレームの全体輝度と星位置輝度から品質メトリクスを算出する。
 pub fn estimate_frame_metrics(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     reference_stars: &[StarDetection],
 ) -> Option<Vec<FrameMetrics>> {
-    if images.is_empty() || images.len() != transforms.len() {
+    if paths.is_empty() || paths.len() != transforms.len() {
         return None;
     }
 
     // 全体輝度スコアと参照星位置の輝度スコアを併用してフレーム品質を表す。
-    let mut out = Vec::with_capacity(images.len());
-    for (img, t) in images.iter().zip(transforms.iter()) {
-        let luma = img.to_luma8();
-        let step_x = (img.width() / 128).max(1);
-        let step_y = (img.height() / 128).max(1);
+    let mut out = Vec::with_capacity(paths.len());
+    for (path, t) in paths.iter().zip(transforms.iter()) {
+        let luma = open_luma_image(path)?;
+        let step_x = (luma.width() / 128).max(1);
+        let step_y = (luma.height() / 128).max(1);
 
         let mut sum = 0.0_f32;
         let mut n = 0_u32;
         let mut y = 0;
-        while y < img.height() {
+        while y < luma.height() {
             let mut x = 0;
-            while x < img.width() {
+            while x < luma.width() {
                 sum += luma.get_pixel(x, y)[0] as f32 / 255.0;
                 n += 1;
                 x += step_x;
@@ -463,23 +481,23 @@ pub fn estimate_frame_metrics(
 
 /// スコア両端を除外したフレーム群で平均スタックする。
 pub fn stack_images_trimmed_mean(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     metrics: &[FrameMetrics],
     trim_ratio: f32,
 ) -> Option<RgbImage> {
     let selected = select_trimmed_indices(metrics, trim_ratio)?;
-    stack_images_average_on_indices(images, transforms, &selected)
+    stack_images_average_on_indices(paths, transforms, &selected)
 }
 
 /// スコア中央値付近の帯域を使って中央値近似スタックを行う。
 pub fn stack_images_median_approx(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     metrics: &[FrameMetrics],
     middle_ratio: f32,
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() || images.len() != metrics.len() {
+    if paths.is_empty() || paths.len() != transforms.len() || paths.len() != metrics.len() {
         return None;
     }
 
@@ -499,32 +517,27 @@ pub fn stack_images_median_approx(
         .map(|(_, i)| *i)
         .collect::<Vec<_>>();
 
-    stack_images_average_on_indices(images, transforms, &selected)
+    stack_images_average_on_indices(paths, transforms, &selected)
 }
 
 /// 画素ごとの最大値を採用する最大値スタックを行う。
 pub fn stack_images_max(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() {
+    if paths.is_empty() || paths.len() != transforms.len() {
         return None;
     }
 
-    let width = images[0].width();
-    let height = images[0].height();
-    if images.iter().any(|img| img.width() != width || img.height() != height) {
-        return None;
-    }
-
-    let rgbs = images.iter().map(|img| img.to_rgb8()).collect::<Vec<_>>();
+    let (width, height) = validate_image_dimensions(paths)?;
     let mut out = RgbImage::new(width, height);
 
     for y in 0..height {
         for x in 0..width {
             let mut best = [0.0_f32; 3];
 
-            for (rgb, t) in rgbs.iter().zip(transforms.iter()) {
+            for (path, t) in paths.iter().zip(transforms.iter()) {
+                let rgb = open_rgb_image(path)?;
                 let det = t.a * t.a + t.b * t.b;
                 if det <= 1e-8 {
                     continue;
@@ -535,7 +548,7 @@ pub fn stack_images_max(
                 let sx = (t.a * vx + t.b * vy) / det;
                 let sy = (-t.b * vx + t.a * vy) / det;
 
-                let p = match sample_bilinear(rgb, sx, sy) {
+                let p = match sample_bilinear(&rgb, sx, sy) {
                     Some(v) => v,
                     None => continue,
                 };
@@ -562,15 +575,15 @@ pub fn stack_images_max(
 
 /// トリム平均と最大値を混合してパーセンタイル風の見た目を作る。
 pub fn stack_images_percentile_mix(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     metrics: &[FrameMetrics],
     p: f32,
     trim_ratio: f32,
 ) -> Option<RgbImage> {
     // 中央寄り平均画像と最大値画像を混合し、ハイライト保持を調整する。
-    let mean_img = stack_images_trimmed_mean(images, transforms, metrics, trim_ratio)?;
-    let max_img = stack_images_max(images, transforms)?;
+    let mean_img = stack_images_trimmed_mean(paths, transforms, metrics, trim_ratio)?;
+    let max_img = stack_images_max(paths, transforms)?;
     let alpha = ((p - 0.5) / 0.48).clamp(0.0, 0.35);
 
     let width = mean_img.width();
@@ -593,12 +606,12 @@ pub fn stack_images_percentile_mix(
 
 /// スコアのシグマクリップでフレーム選別して平均スタックする。
 pub fn stack_images_sigma_clip_mean(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     metrics: &[FrameMetrics],
     k: f32,
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() || images.len() != metrics.len() {
+    if paths.is_empty() || paths.len() != transforms.len() || paths.len() != metrics.len() {
         return None;
     }
 
@@ -626,21 +639,21 @@ pub fn stack_images_sigma_clip_mean(
     };
 
     if selected.is_empty() {
-        return stack_images_average(images, transforms);
+        return stack_images_average(paths, transforms);
     }
 
-    stack_images_average_on_indices(images, transforms, &selected)
+    stack_images_average_on_indices(paths, transforms, &selected)
 }
 
 /// フレーム品質に応じた重み付き平均スタックを行う。
 pub fn stack_images_weighted_mean(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     metrics: &[FrameMetrics],
     beta: f32,
     gamma: f32,
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() || images.len() != metrics.len() {
+    if paths.is_empty() || paths.len() != transforms.len() || paths.len() != metrics.len() {
         return None;
     }
 
@@ -664,7 +677,7 @@ pub fn stack_images_weighted_mean(
         })
         .collect::<Vec<_>>();
 
-    stack_images_weighted(images, transforms, &weights)
+    stack_images_weighted(paths, transforms, &weights)
 }
 
 /// 空スタックと地上スタックを地上マスクでブレンド合成する。
@@ -764,26 +777,23 @@ fn select_trimmed_indices(metrics: &[FrameMetrics], trim_ratio: f32) -> Option<V
 
 /// 指定インデックスのフレームだけを使って平均スタックする。
 fn stack_images_average_on_indices(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     indices: &[usize],
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() || indices.is_empty() {
+    if paths.is_empty() || paths.len() != transforms.len() || indices.is_empty() {
         return None;
     }
 
-    let width = images[0].width();
-    let height = images[0].height();
-    if images.iter().any(|img| img.width() != width || img.height() != height) {
-        return None;
-    }
-
-    let rgbs = images.iter().map(|img| img.to_rgb8()).collect::<Vec<_>>();
+    let (width, height) = validate_image_dimensions(paths)?;
     let mut sum = vec![[0.0_f32; 3]; (width * height) as usize];
     let mut cnt = vec![0_u16; (width * height) as usize];
 
     for &i in indices {
-        let rgb = &rgbs[i];
+        if i >= paths.len() {
+            return None;
+        }
+        let rgb = open_rgb_image(&paths[i])?;
         let t = transforms[i];
         let det = t.a * t.a + t.b * t.b;
         if det <= 1e-8 {
@@ -797,7 +807,7 @@ fn stack_images_average_on_indices(
                 let sx = (t.a * vx + t.b * vy) / det;
                 let sy = (-t.b * vx + t.a * vy) / det;
 
-                let p = match sample_bilinear(rgb, sx, sy) {
+                let p = match sample_bilinear(&rgb, sx, sy) {
                     Some(v) => v,
                     None => continue,
                 };
@@ -838,28 +848,23 @@ fn stack_images_average_on_indices(
 
 /// 画素ごとに重み付き平均でスタックする内部実装。
 fn stack_images_weighted(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     weights: &[f32],
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() || images.len() != weights.len() {
+    if paths.is_empty() || paths.len() != transforms.len() || paths.len() != weights.len() {
         return None;
     }
 
-    let width = images[0].width();
-    let height = images[0].height();
-    if images.iter().any(|img| img.width() != width || img.height() != height) {
-        return None;
-    }
-
-    let rgbs = images.iter().map(|img| img.to_rgb8()).collect::<Vec<_>>();
+    let (width, height) = validate_image_dimensions(paths)?;
     let mut sum = vec![[0.0_f32; 3]; (width * height) as usize];
     let mut wsum = vec![0.0_f32; (width * height) as usize];
 
-    for ((rgb, t), &w) in rgbs.iter().zip(transforms.iter()).zip(weights.iter()) {
+    for ((path, t), &w) in paths.iter().zip(transforms.iter()).zip(weights.iter()) {
         if w <= 0.0 {
             continue;
         }
+        let rgb = open_rgb_image(path)?;
         let det = t.a * t.a + t.b * t.b;
         if det <= 1e-8 {
             continue;
@@ -872,7 +877,7 @@ fn stack_images_weighted(
                 let sx = (t.a * vx + t.b * vy) / det;
                 let sy = (-t.b * vx + t.a * vy) / det;
 
-                let p = match sample_bilinear(rgb, sx, sy) {
+                let p = match sample_bilinear(&rgb, sx, sy) {
                     Some(v) => v,
                     None => continue,
                 };
@@ -937,48 +942,31 @@ fn sample_luma_bilinear(img: &image::GrayImage, x: f32, y: f32) -> Option<f32> {
     Some(v0 * (1.0 - fy) + v1 * fy)
 }
 
-/// 配列を破壊的にシグマクリップし、残りの平均を返す。
-fn sigma_clip_mean_inplace(values: &mut Vec<f32>, sigma_k: f32, iterations: u32) -> Option<f32> {
-    if values.is_empty() {
-        return None;
-    }
+/// 画像群のサイズ整合を検証し、基準サイズを返す。
+fn validate_image_dimensions(paths: &[PathBuf]) -> Option<(u32, u32)> {
+    let first = paths.first()?;
+    let (width, height) = image_dimensions(first).ok()?;
 
-    // 反復的に平均から kσ を超える値を除外し、残りの平均を返す。
-    for _ in 0..iterations {
-        if values.len() < 2 {
-            break;
-        }
-
-        let n = values.len() as f32;
-        let mean = values.iter().sum::<f32>() / n;
-        let var = values
-            .iter()
-            .map(|v| {
-                let d = *v - mean;
-                d * d
-            })
-            .sum::<f32>()
-            / n;
-        let std = var.sqrt();
-
-        if std <= 1e-6 {
-            break;
-        }
-
-        let before = values.len();
-        let limit = sigma_k * std;
-        values.retain(|v| (*v - mean).abs() <= limit);
-
-        if values.is_empty() || values.len() == before {
-            break;
+    for path in paths.iter().skip(1) {
+        let (w, h) = image_dimensions(path).ok()?;
+        if w != width || h != height {
+            return None;
         }
     }
 
-    if values.is_empty() {
-        None
-    } else {
-        Some(values.iter().sum::<f32>() / values.len() as f32)
-    }
+    Some((width, height))
+}
+
+/// 画像を RGB8 で読み込む。
+fn open_rgb_image(path: &PathBuf) -> Option<RgbImage> {
+    let img = ImageReader::open(path).ok()?.decode().ok()?;
+    Some(img.to_rgb8())
+}
+
+/// 画像をグレースケールで読み込む。
+fn open_luma_image(path: &PathBuf) -> Option<GrayImage> {
+    let img = ImageReader::open(path).ok()?.decode().ok()?;
+    Some(img.to_luma8())
 }
 
 /// 参照星と現在画像の局所ピークを対応付けてペアを返す。
@@ -1148,6 +1136,7 @@ fn sample_bilinear(img: &RgbImage, x: f32, y: f32) -> Option<[f32; 3]> {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgb};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn median_translation_estimation_works() {
@@ -1213,13 +1202,29 @@ mod tests {
         let img1: DynamicImage = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 12, Rgb([10, 20, 30])));
         let img2: DynamicImage = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 12, Rgb([20, 30, 40])));
 
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("star_stack_test_{}", uniq));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let p1 = dir.join("a.png");
+        let p2 = dir.join("b.png");
+        img1.save(&p1).expect("save img1");
+        img2.save(&p2).expect("save img2");
+
         let out = stack_images_average(
-            &[img1, img2],
+            &[p1.clone(), p2.clone()],
             &[SimilarityTransform::identity(), SimilarityTransform::identity()],
         )
         .expect("stack should succeed");
 
         assert_eq!(out.width(), 16);
         assert_eq!(out.height(), 12);
+
+        let _ = std::fs::remove_file(p1);
+        let _ = std::fs::remove_file(p2);
+        let _ = std::fs::remove_dir(dir);
     }
 }

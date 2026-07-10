@@ -275,58 +275,7 @@ pub fn stack_images_average(paths: &[PathBuf], transforms: &[SimilarityTransform
         return None;
     }
 
-    let (width, height) = validate_image_dimensions(paths)?;
-
-    let mut sum = vec![[0.0_f32; 3]; (width * height) as usize];
-    let mut cnt = vec![0_u16; (width * height) as usize];
-
-    // 各出力画素に対して逆変換サンプリングし、平均値を合成する。
-    for (path, t) in paths.iter().zip(transforms.iter()) {
-        let rgb = open_rgb_image(path)?;
-        let det = t.a * t.a + t.b * t.b;
-        if det <= 1e-8 {
-            continue;
-        }
-
-        for y in 0..height {
-            for x in 0..width {
-                let vx = x as f32 - t.tx;
-                let vy = y as f32 - t.ty;
-                let sx = (t.a * vx + t.b * vy) / det;
-                let sy = (-t.b * vx + t.a * vy) / det;
-
-                let p = match sample_bilinear(&rgb, sx, sy) {
-                    Some(v) => v,
-                    None => continue,
-                };
-
-                let idx = (y * width + x) as usize;
-                sum[idx][0] += p[0];
-                sum[idx][1] += p[1];
-                sum[idx][2] += p[2];
-                cnt[idx] += 1;
-            }
-        }
-    }
-
-    let mut out = RgbImage::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y * width + x) as usize;
-            if cnt[idx] == 0 {
-                out.put_pixel(x, y, Rgb([0, 0, 0]));
-                continue;
-            }
-
-            let c = cnt[idx] as f32;
-            let r = (sum[idx][0] / c).clamp(0.0, 255.0) as u8;
-            let g = (sum[idx][1] / c).clamp(0.0, 255.0) as u8;
-            let b = (sum[idx][2] / c).clamp(0.0, 255.0) as u8;
-            out.put_pixel(x, y, Rgb([r, g, b]));
-        }
-    }
-
-    Some(out)
+    stack_images_average_on_indices(paths, transforms, &all_indices(paths.len()))
 }
 
 /// 画素ごとにシグマクリップして外れ値を抑えた平均スタックを行う。
@@ -528,6 +477,28 @@ fn sample_bilinear_from_warp(raw: &[u8], stride: usize, sample: &WarpSample) -> 
 
 fn load_rgb_images(paths: &[PathBuf]) -> Option<Vec<RgbImage>> {
     paths.iter().map(open_rgb_image).collect()
+}
+
+fn prepare_warp_runtime(
+    paths: &[PathBuf],
+    transforms: &[SimilarityTransform],
+) -> Option<(u32, u32, Vec<RgbImage>, Vec<Vec<WarpSample>>)> {
+    if paths.is_empty() || paths.len() != transforms.len() {
+        return None;
+    }
+
+    let (width, height) = validate_image_dimensions(paths)?;
+    let images = load_rgb_images(paths)?;
+    let warp_maps = transforms
+        .iter()
+        .map(|t| build_warp_map(width, height, *t))
+        .collect::<Vec<_>>();
+
+    Some((width, height, images, warp_maps))
+}
+
+fn all_indices(n: usize) -> Vec<usize> {
+    (0..n).collect()
 }
 
 /// 各フレームの全体輝度と星位置輝度から品質メトリクスを算出する。
@@ -907,65 +878,54 @@ fn stack_images_average_on_indices(
         return None;
     }
 
-    let (width, height) = validate_image_dimensions(paths)?;
-    let mut sum = vec![[0.0_f32; 3]; (width * height) as usize];
-    let mut cnt = vec![0_u16; (width * height) as usize];
-
     for &i in indices {
         if i >= paths.len() {
             return None;
         }
-        let rgb = open_rgb_image(&paths[i])?;
-        let t = transforms[i];
-        let det = t.a * t.a + t.b * t.b;
-        if det <= 1e-8 {
-            continue;
-        }
-
-        for y in 0..height {
-            for x in 0..width {
-                let vx = x as f32 - t.tx;
-                let vy = y as f32 - t.ty;
-                let sx = (t.a * vx + t.b * vy) / det;
-                let sy = (-t.b * vx + t.a * vy) / det;
-
-                let p = match sample_bilinear(&rgb, sx, sy) {
-                    Some(v) => v,
-                    None => continue,
-                };
-
-                let idx = (y * width + x) as usize;
-                sum[idx][0] += p[0];
-                sum[idx][1] += p[1];
-                sum[idx][2] += p[2];
-                cnt[idx] += 1;
-            }
-        }
     }
 
-    let mut out = RgbImage::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y * width + x) as usize;
-            if cnt[idx] == 0 {
-                out.put_pixel(x, y, Rgb([0, 0, 0]));
-                continue;
+    let (width, height, images, warp_maps) = prepare_warp_runtime(paths, transforms)?;
+    let stride = (width as usize) * 3;
+    let image_buffers = images
+        .iter()
+        .map(|img| img.as_raw().as_slice())
+        .collect::<Vec<_>>();
+
+    let mut out_raw = vec![0_u8; (width * height * 3) as usize];
+    out_raw
+        .par_chunks_mut(3)
+        .enumerate()
+        .for_each(|(idx, px)| {
+            let mut sum = [0.0_f32; 3];
+            let mut cnt = 0_u16;
+
+            for &frame_idx in indices {
+                let sample = warp_maps[frame_idx][idx];
+                if !sample.valid {
+                    continue;
+                }
+
+                let p = sample_bilinear_from_warp(image_buffers[frame_idx], stride, &sample);
+                sum[0] += p[0];
+                sum[1] += p[1];
+                sum[2] += p[2];
+                cnt += 1;
             }
 
-            let c = cnt[idx] as f32;
-            out.put_pixel(
-                x,
-                y,
-                Rgb([
-                    (sum[idx][0] / c).clamp(0.0, 255.0) as u8,
-                    (sum[idx][1] / c).clamp(0.0, 255.0) as u8,
-                    (sum[idx][2] / c).clamp(0.0, 255.0) as u8,
-                ]),
-            );
-        }
-    }
+            if cnt == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                return;
+            }
 
-    Some(out)
+            let c = cnt as f32;
+            px[0] = (sum[0] / c).clamp(0.0, 255.0) as u8;
+            px[1] = (sum[1] / c).clamp(0.0, 255.0) as u8;
+            px[2] = (sum[2] / c).clamp(0.0, 255.0) as u8;
+        });
+
+    RgbImage::from_raw(width, height, out_raw)
 }
 
 /// 画素ごとに重み付き平均でスタックする内部実装。
@@ -978,63 +938,52 @@ fn stack_images_weighted(
         return None;
     }
 
-    let (width, height) = validate_image_dimensions(paths)?;
-    let mut sum = vec![[0.0_f32; 3]; (width * height) as usize];
-    let mut wsum = vec![0.0_f32; (width * height) as usize];
+    let (width, height, images, warp_maps) = prepare_warp_runtime(paths, transforms)?;
+    let stride = (width as usize) * 3;
+    let image_buffers = images
+        .iter()
+        .map(|img| img.as_raw().as_slice())
+        .collect::<Vec<_>>();
 
-    for ((path, t), &w) in paths.iter().zip(transforms.iter()).zip(weights.iter()) {
-        if w <= 0.0 {
-            continue;
-        }
-        let rgb = open_rgb_image(path)?;
-        let det = t.a * t.a + t.b * t.b;
-        if det <= 1e-8 {
-            continue;
-        }
+    let mut out_raw = vec![0_u8; (width * height * 3) as usize];
+    out_raw
+        .par_chunks_mut(3)
+        .enumerate()
+        .for_each(|(idx, px)| {
+            let mut sum = [0.0_f32; 3];
+            let mut wsum = 0.0_f32;
 
-        for y in 0..height {
-            for x in 0..width {
-                let vx = x as f32 - t.tx;
-                let vy = y as f32 - t.ty;
-                let sx = (t.a * vx + t.b * vy) / det;
-                let sy = (-t.b * vx + t.a * vy) / det;
+            for frame_idx in 0..image_buffers.len() {
+                let w = weights[frame_idx];
+                if w <= 0.0 {
+                    continue;
+                }
 
-                let p = match sample_bilinear(&rgb, sx, sy) {
-                    Some(v) => v,
-                    None => continue,
-                };
+                let sample = warp_maps[frame_idx][idx];
+                if !sample.valid {
+                    continue;
+                }
 
-                let idx = (y * width + x) as usize;
-                sum[idx][0] += p[0] * w;
-                sum[idx][1] += p[1] * w;
-                sum[idx][2] += p[2] * w;
-                wsum[idx] += w;
+                let p = sample_bilinear_from_warp(image_buffers[frame_idx], stride, &sample);
+                sum[0] += p[0] * w;
+                sum[1] += p[1] * w;
+                sum[2] += p[2] * w;
+                wsum += w;
             }
-        }
-    }
 
-    let mut out = RgbImage::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y * width + x) as usize;
-            if wsum[idx] <= 1e-8 {
-                out.put_pixel(x, y, Rgb([0, 0, 0]));
-                continue;
+            if wsum <= 1e-8 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                return;
             }
-            let w = wsum[idx];
-            out.put_pixel(
-                x,
-                y,
-                Rgb([
-                    (sum[idx][0] / w).clamp(0.0, 255.0) as u8,
-                    (sum[idx][1] / w).clamp(0.0, 255.0) as u8,
-                    (sum[idx][2] / w).clamp(0.0, 255.0) as u8,
-                ]),
-            );
-        }
-    }
 
-    Some(out)
+            px[0] = (sum[0] / wsum).clamp(0.0, 255.0) as u8;
+            px[1] = (sum[1] / wsum).clamp(0.0, 255.0) as u8;
+            px[2] = (sum[2] / wsum).clamp(0.0, 255.0) as u8;
+        });
+
+    RgbImage::from_raw(width, height, out_raw)
 }
 
 /// グレースケール画像を双線形補間でサンプリングする。

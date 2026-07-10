@@ -1,6 +1,9 @@
+use std::fs;
+
 use clap::{Args, Parser};
 use image::{DynamicImage, imageops::FilterType};
 use image::ImageReader;
+use serde::Serialize;
 use star_detection::{detect_stars_dog, draw_star_points, GrayImageF32, StarDetection};
 
 #[derive(Parser, Debug)]
@@ -12,6 +15,9 @@ struct Cli {
 
     #[arg(help = "出力画像のパス")]
     output: String,
+
+    #[arg(long, help = "検出結果をJSONで保存するパス（任意）")]
+    output_json: Option<String>,
 
     #[arg(long, default_value_t = 2, help = "出力画像に描画する点の半径")]
     dot_radius: u32,
@@ -54,9 +60,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     draw_star_points(&mut out, &detections, cli.dot_radius);
 
     out.save(&cli.output)?;
+
+    if let Some(path) = &cli.output_json {
+        save_detections_json(path, &detections)?;
+        println!("Saved detections json to {}", path);
+    }
+
     println!("Detected {} stars", detections.len());
     println!("Saved output to {}", cli.output);
 
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct StarDetectionJson {
+    x: u32,
+    y: u32,
+    response: f32,
+}
+
+#[derive(Debug, Serialize)]
+struct StarDetectionsFile {
+    stars: Vec<StarDetectionJson>,
+}
+
+fn save_detections_json(path: &str, detections: &[StarDetection]) -> Result<(), Box<dyn std::error::Error>> {
+    let stars = detections
+        .iter()
+        .map(|s| StarDetectionJson {
+            x: s.x,
+            y: s.y,
+            response: s.response,
+        })
+        .collect::<Vec<_>>();
+
+    let payload = StarDetectionsFile { stars };
+    let json = serde_json::to_string_pretty(&payload)?;
+    fs::write(path, json)?;
     Ok(())
 }
 

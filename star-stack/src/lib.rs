@@ -1,5 +1,8 @@
-use image::{DynamicImage, GrayImage, Rgb, RgbImage};
-use star_detection::{detect_stars_dog, GrayImageF32, StarDetection};
+use std::path::PathBuf;
+
+use image::{image_dimensions, GrayImage, ImageReader, Rgb, RgbImage};
+use rayon::prelude::*;
+use star_detection::StarDetection;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SimilarityTransform {
@@ -10,6 +13,7 @@ pub struct SimilarityTransform {
 }
 
 impl SimilarityTransform {
+    /// 恒等変換を返す。
     pub fn identity() -> Self {
         Self {
             a: 1.0,
@@ -20,63 +24,16 @@ impl SimilarityTransform {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct StackConfig {
-    pub max_dimension: Option<u32>,
-    pub sigma_small: f32,
-    pub sigma_large: f32,
-    pub threshold: f32,
-    pub min_distance: u32,
-    pub max_match_distance: f32,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct FrameMetrics {
     pub score: f32,
     pub star_score: f32,
 }
 
-impl Default for StackConfig {
-    fn default() -> Self {
-        Self {
-            max_dimension: Some(1536),
-            sigma_small: 1.0,
-            sigma_large: 2.2,
-            threshold: 0.03,
-            min_distance: 4,
-            max_match_distance: 24.0,
-        }
-    }
-}
-
-pub fn detect_stars_for_stack(image: &DynamicImage, cfg: &StackConfig) -> Vec<StarDetection> {
-    let img = resized_for_detection(image, cfg.max_dimension);
-    let luma = img.to_luma8();
-    let gray_f32 = GrayImageF32::from_luma8(&luma);
-
-    let mut stars = detect_stars_dog(
-        &gray_f32,
-        cfg.sigma_small,
-        cfg.sigma_large,
-        cfg.threshold,
-        cfg.min_distance,
-    );
-
-    if img.width() != image.width() || img.height() != image.height() {
-        let sx = image.width() as f32 / img.width() as f32;
-        let sy = image.height() as f32 / img.height() as f32;
-        for s in &mut stars {
-            s.x = ((s.x as f32 * sx).round() as u32).min(image.width().saturating_sub(1));
-            s.y = ((s.y as f32 * sy).round() as u32).min(image.height().saturating_sub(1));
-        }
-    }
-
-    stars
-}
-
+/// 参照画像の星を基準に、現在画像への相似変換を反復推定する。
 pub fn estimate_similarity_from_reference_stars(
-    reference_image: &DynamicImage,
-    current_image: &DynamicImage,
+    reference_luma: &GrayImage,
+    current_luma: &GrayImage,
     reference_stars: &[StarDetection],
     initial: SimilarityTransform,
     search_radius: u32,
@@ -86,14 +43,15 @@ pub fn estimate_similarity_from_reference_stars(
         return initial;
     }
 
-    let ref_luma = reference_image.to_luma8();
-    let cur_luma = current_image.to_luma8();
+    let ref_luma = reference_luma;
+    let cur_luma = current_luma;
 
     let mut model = initial;
+    // 参照星と輝度ピークの対応付けと再推定を数回反復して収束を狙う。
     for _ in 0..3 {
         let pairs = match_reference_stars_to_image(
-            &ref_luma,
-            &cur_luma,
+            ref_luma,
+            cur_luma,
             reference_stars,
             model,
             search_radius,
@@ -112,6 +70,7 @@ pub fn estimate_similarity_from_reference_stars(
     model
 }
 
+/// 星の対応から平行移動のみを推定する。
 pub fn estimate_translation_by_star_matching(
     reference: &[StarDetection],
     current: &[StarDetection],
@@ -125,6 +84,7 @@ pub fn estimate_translation_by_star_matching(
     }
 }
 
+/// 星の対応から回転・拡大縮小・平行移動を含む相似変換を推定する。
 pub fn estimate_similarity_by_star_matching(
     reference: &[StarDetection],
     current: &[StarDetection],
@@ -134,6 +94,7 @@ pub fn estimate_similarity_by_star_matching(
         return estimate_translation_by_star_matching(reference, current, max_match_distance);
     }
 
+    // まず平行移動を粗く推定して対応点探索の初期値に使う。
     let (coarse_tx, coarse_ty) = estimate_translation_median(reference, current, max_match_distance * 1.5);
     let mut pairs = build_pairs(reference, current, coarse_tx, coarse_ty, max_match_distance * 1.5);
 
@@ -151,6 +112,7 @@ pub fn estimate_similarity_by_star_matching(
         ..SimilarityTransform::identity()
     });
 
+    // 外れ対応を間引きながらモデルを再推定する。
     for _ in 0..2 {
         let thr2 = max_match_distance * max_match_distance;
         pairs.retain(|(sx, sy, tx, ty)| {
@@ -173,6 +135,7 @@ pub fn estimate_similarity_by_star_matching(
     model
 }
 
+/// 最近傍対応のオフセット中央値で平行移動を頑健に推定する。
 fn estimate_translation_median(
     reference: &[StarDetection],
     current: &[StarDetection],
@@ -210,6 +173,7 @@ fn estimate_translation_median(
         return (0.0, 0.0);
     }
 
+    // 最近傍対応のオフセット集合から中央値を取り、外れ値耐性を高める。
     offsets.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let tx = offsets[offsets.len() / 2].0;
 
@@ -219,6 +183,7 @@ fn estimate_translation_median(
     (tx, ty)
 }
 
+/// 粗い平行移動を使って星対応ペアを構築する。
 fn build_pairs(
     reference: &[StarDetection],
     current: &[StarDetection],
@@ -257,11 +222,13 @@ fn build_pairs(
     pairs
 }
 
+/// 対応点群から最小二乗で相似変換パラメータを解く。
 fn solve_similarity(pairs: &[(f32, f32, f32, f32)]) -> Option<SimilarityTransform> {
     if pairs.len() < 3 {
         return None;
     }
 
+    // 重心基準で相似変換（回転・拡大縮小・平行移動）を最小二乗で解く。
     let n = pairs.len() as f32;
     let (mut mx, mut my, mut mu, mut mv) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
     for (x, y, u, v) in pairs {
@@ -302,215 +269,333 @@ fn solve_similarity(pairs: &[(f32, f32, f32, f32)]) -> Option<SimilarityTransfor
     Some(SimilarityTransform { a, b, tx, ty })
 }
 
-pub fn stack_images_average(images: &[DynamicImage], transforms: &[SimilarityTransform]) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() {
+/// 逆変換サンプリングを用いた単純平均スタックを行う。
+pub fn stack_images_average(paths: &[PathBuf], transforms: &[SimilarityTransform]) -> Option<RgbImage> {
+    if paths.is_empty() || paths.len() != transforms.len() {
         return None;
     }
 
-    let width = images[0].width();
-    let height = images[0].height();
-
-    if images.iter().any(|img| img.width() != width || img.height() != height) {
-        return None;
-    }
-
-    let mut sum = vec![[0.0_f32; 3]; (width * height) as usize];
-    let mut cnt = vec![0_u16; (width * height) as usize];
-
-    for (img, t) in images.iter().zip(transforms.iter()) {
-        let rgb = img.to_rgb8();
-        let det = t.a * t.a + t.b * t.b;
-        if det <= 1e-8 {
-            continue;
-        }
-
-        for y in 0..height {
-            for x in 0..width {
-                let vx = x as f32 - t.tx;
-                let vy = y as f32 - t.ty;
-                let sx = (t.a * vx + t.b * vy) / det;
-                let sy = (-t.b * vx + t.a * vy) / det;
-
-                let p = match sample_bilinear(&rgb, sx, sy) {
-                    Some(v) => v,
-                    None => continue,
-                };
-
-                let idx = (y * width + x) as usize;
-                sum[idx][0] += p[0];
-                sum[idx][1] += p[1];
-                sum[idx][2] += p[2];
-                cnt[idx] += 1;
-            }
-        }
-    }
-
-    let mut out = RgbImage::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y * width + x) as usize;
-            if cnt[idx] == 0 {
-                out.put_pixel(x, y, Rgb([0, 0, 0]));
-                continue;
-            }
-
-            let c = cnt[idx] as f32;
-            let r = (sum[idx][0] / c).clamp(0.0, 255.0) as u8;
-            let g = (sum[idx][1] / c).clamp(0.0, 255.0) as u8;
-            let b = (sum[idx][2] / c).clamp(0.0, 255.0) as u8;
-            out.put_pixel(x, y, Rgb([r, g, b]));
-        }
-    }
-
-    Some(out)
+    stack_images_average_on_indices(paths, transforms, &all_indices(paths.len()))
 }
 
+/// 画素ごとにシグマクリップして外れ値を抑えた平均スタックを行う。
 pub fn stack_images_sigma_clip(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     sigma_k: f32,
     iterations: u32,
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() {
+    if paths.is_empty() || paths.len() != transforms.len() {
         return None;
     }
 
-    let width = images[0].width();
-    let height = images[0].height();
+    let (width, height) = validate_image_dimensions(paths)?;
+    let images = load_rgb_images(paths)?;
+    let warp_maps = transforms
+        .iter()
+        .map(|t| build_warp_map(width, height, *t))
+        .collect::<Vec<_>>();
+    let image_buffers = images
+        .iter()
+        .map(|img| img.as_raw().as_slice())
+        .collect::<Vec<_>>();
+    let stride = (width as usize) * 3;
 
-    if images.iter().any(|img| img.width() != width || img.height() != height) {
-        return None;
-    }
+    let n_pix = (width * height) as usize;
+    let mut mean = vec![[0.0_f32; 3]; n_pix];
+    let mut std = vec![[0.0_f32; 3]; n_pix];
+    let passes = iterations.max(1);
 
-    let rgbs = images.iter().map(|img| img.to_rgb8()).collect::<Vec<_>>();
-    let mut out = RgbImage::new(width, height);
+    // 反復ごとにシグマクリップ判定を更新する。画像ロードと座標変換は事前計算済み。
+    for pass in 0..passes {
+        mean.par_iter_mut()
+            .zip(std.par_iter_mut())
+            .enumerate()
+            .for_each(|(idx, (mean_px, std_px))| {
+                let prev_mean = *mean_px;
+                let prev_std = *std_px;
 
-    let mut rs = Vec::<f32>::with_capacity(images.len());
-    let mut gs = Vec::<f32>::with_capacity(images.len());
-    let mut bs = Vec::<f32>::with_capacity(images.len());
+                let mut sum = [0.0_f32; 3];
+                let mut sum2 = [0.0_f32; 3];
+                let mut cnt = [0_u16; 3];
 
-    for y in 0..height {
-        for x in 0..width {
-            rs.clear();
-            gs.clear();
-            bs.clear();
+                for frame_idx in 0..image_buffers.len() {
+                    let sample = warp_maps[frame_idx][idx];
+                    if sample.x0 == INVALID_WARP_X {
+                        continue;
+                    }
 
-            for (rgb, t) in rgbs.iter().zip(transforms.iter()) {
-                let det = t.a * t.a + t.b * t.b;
-                if det <= 1e-8 {
-                    continue;
+                    let p = sample_bilinear_from_warp(image_buffers[frame_idx], stride, &sample);
+                    for c in 0..3 {
+                        let keep = if pass == 0 {
+                            true
+                        } else {
+                            let s = prev_std[c];
+                            s <= 1e-6 || (p[c] - prev_mean[c]).abs() <= sigma_k * s
+                        };
+
+                        if keep {
+                            sum[c] += p[c];
+                            sum2[c] += p[c] * p[c];
+                            cnt[c] += 1;
+                        }
+                    }
                 }
 
-                let vx = x as f32 - t.tx;
-                let vy = y as f32 - t.ty;
-                let sx = (t.a * vx + t.b * vy) / det;
-                let sy = (-t.b * vx + t.a * vy) / det;
+                for c in 0..3 {
+                    if cnt[c] == 0 {
+                        mean_px[c] = 0.0;
+                        std_px[c] = 0.0;
+                        continue;
+                    }
 
-                let p = match sample_bilinear(rgb, sx, sy) {
-                    Some(v) => v,
-                    None => continue,
-                };
-
-                rs.push(p[0]);
-                gs.push(p[1]);
-                bs.push(p[2]);
-            }
-
-            if rs.is_empty() {
-                out.put_pixel(x, y, Rgb([0, 0, 0]));
-                continue;
-            }
-
-            let r = sigma_clip_mean_inplace(&mut rs, sigma_k, iterations).unwrap_or(0.0);
-            let g = sigma_clip_mean_inplace(&mut gs, sigma_k, iterations).unwrap_or(0.0);
-            let b = sigma_clip_mean_inplace(&mut bs, sigma_k, iterations).unwrap_or(0.0);
-
-            out.put_pixel(
-                x,
-                y,
-                Rgb([
-                    r.clamp(0.0, 255.0) as u8,
-                    g.clamp(0.0, 255.0) as u8,
-                    b.clamp(0.0, 255.0) as u8,
-                ]),
-            );
-        }
+                    let n = cnt[c] as f32;
+                    let m = sum[c] / n;
+                    let var = (sum2[c] / n - m * m).max(0.0);
+                    mean_px[c] = m;
+                    std_px[c] = var.sqrt();
+                }
+            });
     }
 
-    Some(out)
+    let mut out_raw = vec![0_u8; (width * height * 3) as usize];
+    out_raw
+        .par_chunks_mut(3)
+        .enumerate()
+        .for_each(|(idx, px)| {
+            px[0] = mean[idx][0].clamp(0.0, 255.0) as u8;
+            px[1] = mean[idx][1].clamp(0.0, 255.0) as u8;
+            px[2] = mean[idx][2].clamp(0.0, 255.0) as u8;
+        });
+
+    RgbImage::from_raw(width, height, out_raw)
 }
 
+#[derive(Clone, Copy)]
+struct WarpSample {
+    x0: u32,
+    y0: u32,
+    fx: f32,
+    fy: f32,
+}
+
+const INVALID_WARP_X: u32 = u32::MAX;
+
+fn build_warp_map(width: u32, height: u32, t: SimilarityTransform) -> Vec<WarpSample> {
+    let n_pix = (width * height) as usize;
+    let invalid = WarpSample {
+        x0: INVALID_WARP_X,
+        y0: 0,
+        fx: 0.0,
+        fy: 0.0,
+    };
+
+    if width < 2 || height < 2 {
+        return vec![invalid; n_pix];
+    }
+
+    let det = t.a * t.a + t.b * t.b;
+    if det <= 1e-8 {
+        return vec![invalid; n_pix];
+    }
+
+    let inv_det = 1.0 / det;
+    let dsx_dx = t.a * inv_det;
+    let dsy_dx = -t.b * inv_det;
+    let dsx_dy = t.b * inv_det;
+    let dsy_dy = t.a * inv_det;
+
+    // x=0,y=0 での逆変換座標を起点にし、x/y 方向の増分だけで走査する。
+    let mut row_sx = (-t.a * t.tx - t.b * t.ty) * inv_det;
+    let mut row_sy = (t.b * t.tx - t.a * t.ty) * inv_det;
+
+    let max_x = (width - 1) as f32;
+    let max_y = (height - 1) as f32;
+    let mut map = vec![invalid; n_pix];
+
+    for y in 0..height {
+        let mut sx = row_sx;
+        let mut sy = row_sy;
+        let mut idx = (y * width) as usize;
+        for _ in 0..width {
+            if sx >= 0.0 && sy >= 0.0 && sx < max_x && sy < max_y {
+                let x0 = sx.floor() as u32;
+                let y0 = sy.floor() as u32;
+                map[idx] = WarpSample {
+                    x0,
+                    y0,
+                    fx: sx - x0 as f32,
+                    fy: sy - y0 as f32,
+                };
+            }
+
+            sx += dsx_dx;
+            sy += dsy_dx;
+            idx += 1;
+        }
+
+        row_sx += dsx_dy;
+        row_sy += dsy_dy;
+    }
+
+    map
+}
+
+fn sample_bilinear_from_warp(raw: &[u8], stride: usize, sample: &WarpSample) -> [f32; 3] {
+    let x0 = sample.x0 as usize;
+    let y0 = sample.y0 as usize;
+    let fx = sample.fx;
+    let fy = sample.fy;
+
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+
+    let base = y0 * stride + x0 * 3;
+    let right = base + 3;
+    let down = base + stride;
+    let down_right = down + 3;
+
+    let mut out = [0.0_f32; 3];
+    for c in 0..3 {
+        let p00 = raw[base + c] as f32;
+        let p10 = raw[right + c] as f32;
+        let p01 = raw[down + c] as f32;
+        let p11 = raw[down_right + c] as f32;
+        out[c] = p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11;
+    }
+
+    out
+}
+
+fn load_rgb_images(paths: &[PathBuf]) -> Option<Vec<RgbImage>> {
+    paths.iter().map(open_rgb_image).collect()
+}
+
+fn prepare_warp_runtime(
+    paths: &[PathBuf],
+    transforms: &[SimilarityTransform],
+) -> Option<(u32, u32, Vec<RgbImage>, Vec<Vec<WarpSample>>)> {
+    if paths.is_empty() || paths.len() != transforms.len() {
+        return None;
+    }
+
+    let (width, height) = validate_image_dimensions(paths)?;
+    let images = load_rgb_images(paths)?;
+    let warp_maps = transforms
+        .iter()
+        .map(|t| build_warp_map(width, height, *t))
+        .collect::<Vec<_>>();
+
+    Some((width, height, images, warp_maps))
+}
+
+fn all_indices(n: usize) -> Vec<usize> {
+    (0..n).collect()
+}
+
+/// 各フレームの全体輝度と星位置輝度から品質メトリクスを算出する。
 pub fn estimate_frame_metrics(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     reference_stars: &[StarDetection],
 ) -> Option<Vec<FrameMetrics>> {
-    if images.is_empty() || images.len() != transforms.len() {
+    let luma_images = paths
+        .iter()
+        .map(open_luma_image)
+        .collect::<Option<Vec<_>>>()?;
+
+    estimate_frame_metrics_from_luma(&luma_images, transforms, reference_stars)
+}
+
+pub fn estimate_frame_metrics_from_luma(
+    luma_images: &[GrayImage],
+    transforms: &[SimilarityTransform],
+    reference_stars: &[StarDetection],
+) -> Option<Vec<FrameMetrics>> {
+    if luma_images.is_empty() || luma_images.len() != transforms.len() {
         return None;
     }
 
-    let mut out = Vec::with_capacity(images.len());
-    for (img, t) in images.iter().zip(transforms.iter()) {
-        let luma = img.to_luma8();
-        let step_x = (img.width() / 128).max(1);
-        let step_y = (img.height() / 128).max(1);
-
-        let mut sum = 0.0_f32;
-        let mut n = 0_u32;
-        let mut y = 0;
-        while y < img.height() {
-            let mut x = 0;
-            while x < img.width() {
-                sum += luma.get_pixel(x, y)[0] as f32 / 255.0;
-                n += 1;
-                x += step_x;
-            }
-            y += step_y;
-        }
-
-        let score = if n > 0 { sum / n as f32 } else { 0.0 };
-
-        let mut star_sum = 0.0_f32;
-        let mut star_n = 0_u32;
-        for s in reference_stars.iter().take(3000) {
-            let (sx, sy) = inverse_transform_point(*t, s.x as f32, s.y as f32);
-            if let Some(v) = sample_luma_bilinear(&luma, sx, sy) {
-                star_sum += v;
-                star_n += 1;
-            }
-        }
-        let star_score = if star_n > 0 {
-            star_sum / star_n as f32
-        } else {
-            0.0
-        };
-
-        out.push(FrameMetrics { score, star_score });
+    let (width, height) = {
+        let first = luma_images.first()?;
+        (first.width(), first.height())
+    };
+    if luma_images
+        .iter()
+        .skip(1)
+        .any(|img| img.width() != width || img.height() != height)
+    {
+        return None;
     }
 
-    Some(out)
+    // 全体輝度スコアと参照星位置の輝度スコアを併用してフレーム品質を表す。
+    luma_images
+        .par_iter()
+        .zip(transforms.par_iter())
+        .map(|(luma, t)| {
+            let step_x = (luma.width() / 128).max(1);
+            let step_y = (luma.height() / 128).max(1);
+
+            let mut sum = 0.0_f32;
+            let mut n = 0_u32;
+            let mut y = 0;
+            while y < luma.height() {
+                let mut x = 0;
+                while x < luma.width() {
+                    sum += luma.get_pixel(x, y)[0] as f32 / 255.0;
+                    n += 1;
+                    x += step_x;
+                }
+                y += step_y;
+            }
+
+            let score = if n > 0 { sum / n as f32 } else { 0.0 };
+
+            let mut star_sum = 0.0_f32;
+            let mut star_n = 0_u32;
+            for s in reference_stars.iter().take(3000) {
+                let (sx, sy) = inverse_transform_point(*t, s.x as f32, s.y as f32);
+                if let Some(v) = sample_luma_bilinear(&luma, sx, sy) {
+                    star_sum += v;
+                    star_n += 1;
+                }
+            }
+            let star_score = if star_n > 0 {
+                star_sum / star_n as f32
+            } else {
+                0.0
+            };
+
+            Some(FrameMetrics { score, star_score })
+        })
+        .collect()
 }
 
+/// スコア両端を除外したフレーム群で平均スタックする。
 pub fn stack_images_trimmed_mean(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     metrics: &[FrameMetrics],
     trim_ratio: f32,
 ) -> Option<RgbImage> {
     let selected = select_trimmed_indices(metrics, trim_ratio)?;
-    stack_images_average_on_indices(images, transforms, &selected)
+    stack_images_average_on_indices(paths, transforms, &selected)
 }
 
+/// スコア中央値付近の帯域を使って中央値近似スタックを行う。
 pub fn stack_images_median_approx(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     metrics: &[FrameMetrics],
     middle_ratio: f32,
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() || images.len() != metrics.len() {
+    if paths.is_empty() || paths.len() != transforms.len() || paths.len() != metrics.len() {
         return None;
     }
 
+    // スコア中央値近傍のフレーム帯を選んで平均し、中央値的な頑健性を近似する。
     let mut pairs = metrics
         .iter()
         .enumerate()
@@ -526,75 +611,63 @@ pub fn stack_images_median_approx(
         .map(|(_, i)| *i)
         .collect::<Vec<_>>();
 
-    stack_images_average_on_indices(images, transforms, &selected)
+    stack_images_average_on_indices(paths, transforms, &selected)
 }
 
+/// 画素ごとの最大値を採用する最大値スタックを行う。
 pub fn stack_images_max(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() {
+    if paths.is_empty() || paths.len() != transforms.len() {
         return None;
     }
 
-    let width = images[0].width();
-    let height = images[0].height();
-    if images.iter().any(|img| img.width() != width || img.height() != height) {
-        return None;
-    }
+    let (width, height, images, warp_maps) = prepare_warp_runtime(paths, transforms)?;
+    let stride = (width as usize) * 3;
+    let image_buffers = images
+        .iter()
+        .map(|img| img.as_raw().as_slice())
+        .collect::<Vec<_>>();
 
-    let rgbs = images.iter().map(|img| img.to_rgb8()).collect::<Vec<_>>();
-    let mut out = RgbImage::new(width, height);
-
-    for y in 0..height {
-        for x in 0..width {
+    let mut out_raw = vec![0_u8; (width * height * 3) as usize];
+    out_raw
+        .par_chunks_mut(3)
+        .enumerate()
+        .for_each(|(idx, px)| {
             let mut best = [0.0_f32; 3];
 
-            for (rgb, t) in rgbs.iter().zip(transforms.iter()) {
-                let det = t.a * t.a + t.b * t.b;
-                if det <= 1e-8 {
+            for frame_idx in 0..image_buffers.len() {
+                let sample = warp_maps[frame_idx][idx];
+                if sample.x0 == INVALID_WARP_X {
                     continue;
                 }
 
-                let vx = x as f32 - t.tx;
-                let vy = y as f32 - t.ty;
-                let sx = (t.a * vx + t.b * vy) / det;
-                let sy = (-t.b * vx + t.a * vy) / det;
-
-                let p = match sample_bilinear(rgb, sx, sy) {
-                    Some(v) => v,
-                    None => continue,
-                };
-
+                let p = sample_bilinear_from_warp(image_buffers[frame_idx], stride, &sample);
                 best[0] = best[0].max(p[0]);
                 best[1] = best[1].max(p[1]);
                 best[2] = best[2].max(p[2]);
             }
 
-            out.put_pixel(
-                x,
-                y,
-                Rgb([
-                    best[0].clamp(0.0, 255.0) as u8,
-                    best[1].clamp(0.0, 255.0) as u8,
-                    best[2].clamp(0.0, 255.0) as u8,
-                ]),
-            );
-        }
-    }
+            px[0] = best[0].clamp(0.0, 255.0) as u8;
+            px[1] = best[1].clamp(0.0, 255.0) as u8;
+            px[2] = best[2].clamp(0.0, 255.0) as u8;
+        });
 
-    Some(out)
+    RgbImage::from_raw(width, height, out_raw)
 }
 
+/// トリム平均と最大値を混合してパーセンタイル風の見た目を作る。
 pub fn stack_images_percentile_mix(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     metrics: &[FrameMetrics],
     p: f32,
     trim_ratio: f32,
 ) -> Option<RgbImage> {
-    let mean_img = stack_images_trimmed_mean(images, transforms, metrics, trim_ratio)?;
-    let max_img = stack_images_max(images, transforms)?;
+    // 中央寄り平均画像と最大値画像を混合し、ハイライト保持を調整する。
+    let mean_img = stack_images_trimmed_mean(paths, transforms, metrics, trim_ratio)?;
+    let max_img = stack_images_max(paths, transforms)?;
     let alpha = ((p - 0.5) / 0.48).clamp(0.0, 0.35);
 
     let width = mean_img.width();
@@ -615,13 +688,14 @@ pub fn stack_images_percentile_mix(
     Some(out)
 }
 
+/// スコアのシグマクリップでフレーム選別して平均スタックする。
 pub fn stack_images_sigma_clip_mean(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     metrics: &[FrameMetrics],
     k: f32,
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() || images.len() != metrics.len() {
+    if paths.is_empty() || paths.len() != transforms.len() || paths.len() != metrics.len() {
         return None;
     }
 
@@ -649,20 +723,21 @@ pub fn stack_images_sigma_clip_mean(
     };
 
     if selected.is_empty() {
-        return stack_images_average(images, transforms);
+        return stack_images_average(paths, transforms);
     }
 
-    stack_images_average_on_indices(images, transforms, &selected)
+    stack_images_average_on_indices(paths, transforms, &selected)
 }
 
+/// フレーム品質に応じた重み付き平均スタックを行う。
 pub fn stack_images_weighted_mean(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     metrics: &[FrameMetrics],
     beta: f32,
     gamma: f32,
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() || images.len() != metrics.len() {
+    if paths.is_empty() || paths.len() != transforms.len() || paths.len() != metrics.len() {
         return None;
     }
 
@@ -676,6 +751,7 @@ pub fn stack_images_weighted_mean(
         .fold(0.0_f32, |acc, v| acc.max(v))
         .max(1e-6);
 
+    // 明るさ偏差と星スコアから重みを作り、寄与度を画素合成へ反映する。
     let weights = metrics
         .iter()
         .map(|m| {
@@ -685,9 +761,10 @@ pub fn stack_images_weighted_mean(
         })
         .collect::<Vec<_>>();
 
-    stack_images_weighted(images, transforms, &weights)
+    stack_images_weighted(paths, transforms, &weights)
 }
 
+/// 空スタックと地上スタックを地上マスクでブレンド合成する。
 pub fn composite_sky_and_ground(
     sky_stack: &RgbImage,
     ground_stack: &RgbImage,
@@ -702,6 +779,7 @@ pub fn composite_sky_and_ground(
         return None;
     }
 
+    // 地上マスクの値をアルファとして、空スタックと地上スタックを合成する。
     let soft = if feather_radius == 0 {
         ground_mask.clone()
     } else {
@@ -730,38 +808,60 @@ pub fn composite_sky_and_ground(
     Some(out)
 }
 
+/// マスクを近傍平均して境界をなだらかにする。
 fn feather_mask(mask: &GrayImage, radius: u32) -> GrayImage {
-    let w = mask.width();
-    let h = mask.height();
-    let r = radius as i32;
+    let w = mask.width() as usize;
+    let h = mask.height() as usize;
+    let r = radius as usize;
 
-    let mut out = GrayImage::new(w, h);
+    let mut integral = vec![0u32; (w + 1) * (h + 1)];
+
+    // 積分画像作成
     for y in 0..h {
+        let mut row_sum = 0u32;
+
         for x in 0..w {
-            let mut sum = 0_u32;
-            let mut n = 0_u32;
+            row_sum += mask.get_pixel(x as u32, y as u32)[0] as u32;
 
-            for yy in (y as i32 - r)..=(y as i32 + r) {
-                for xx in (x as i32 - r)..=(x as i32 + r) {
-                    if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
-                        continue;
-                    }
-                    sum += mask.get_pixel(xx as u32, yy as u32)[0] as u32;
-                    n += 1;
-                }
-            }
-
-            let v = if n == 0 { 0 } else { (sum / n) as u8 };
-            out.put_pixel(x, y, image::Luma([v]));
+            integral[(y + 1) * (w + 1) + x + 1] =
+                integral[y * (w + 1) + x + 1]
+                + row_sum;
         }
     }
+
+    let mut out = GrayImage::new(w as u32, h as u32);
+
+    for y in 0..h {
+        for x in 0..w {
+            let x0 = x.saturating_sub(r);
+            let y0 = y.saturating_sub(r);
+            let x1 = (x + r + 1).min(w);
+            let y1 = (y + r + 1).min(h);
+
+            let area = ((x1 - x0) * (y1 - y0)) as u32;
+
+            let sum =
+                integral[y1 * (w + 1) + x1]
+                - integral[y0 * (w + 1) + x1]
+                - integral[y1 * (w + 1) + x0]
+                + integral[y0 * (w + 1) + x0];
+
+            out.put_pixel(
+                x as u32,
+                y as u32,
+                image::Luma([(sum / area) as u8]),
+            );
+        }
+    }
+
     out
 }
-
+/// トリム率に基づき採用するフレームインデックスを返す。
 fn select_trimmed_indices(metrics: &[FrameMetrics], trim_ratio: f32) -> Option<Vec<usize>> {
     if metrics.is_empty() {
         return None;
     }
+    // score の両端を trim_ratio 分だけ捨てて中央帯のインデックスを返す。
     let mut pairs = metrics
         .iter()
         .enumerate()
@@ -777,152 +877,125 @@ fn select_trimmed_indices(metrics: &[FrameMetrics], trim_ratio: f32) -> Option<V
     Some(pairs[start..end].iter().map(|(_, i)| *i).collect())
 }
 
+/// 指定インデックスのフレームだけを使って平均スタックする。
 fn stack_images_average_on_indices(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     indices: &[usize],
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() || indices.is_empty() {
+    if paths.is_empty() || paths.len() != transforms.len() || indices.is_empty() {
         return None;
     }
-
-    let width = images[0].width();
-    let height = images[0].height();
-    if images.iter().any(|img| img.width() != width || img.height() != height) {
-        return None;
-    }
-
-    let rgbs = images.iter().map(|img| img.to_rgb8()).collect::<Vec<_>>();
-    let mut sum = vec![[0.0_f32; 3]; (width * height) as usize];
-    let mut cnt = vec![0_u16; (width * height) as usize];
 
     for &i in indices {
-        let rgb = &rgbs[i];
-        let t = transforms[i];
-        let det = t.a * t.a + t.b * t.b;
-        if det <= 1e-8 {
-            continue;
-        }
-
-        for y in 0..height {
-            for x in 0..width {
-                let vx = x as f32 - t.tx;
-                let vy = y as f32 - t.ty;
-                let sx = (t.a * vx + t.b * vy) / det;
-                let sy = (-t.b * vx + t.a * vy) / det;
-
-                let p = match sample_bilinear(rgb, sx, sy) {
-                    Some(v) => v,
-                    None => continue,
-                };
-
-                let idx = (y * width + x) as usize;
-                sum[idx][0] += p[0];
-                sum[idx][1] += p[1];
-                sum[idx][2] += p[2];
-                cnt[idx] += 1;
-            }
+        if i >= paths.len() {
+            return None;
         }
     }
 
-    let mut out = RgbImage::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y * width + x) as usize;
-            if cnt[idx] == 0 {
-                out.put_pixel(x, y, Rgb([0, 0, 0]));
-                continue;
+    let (width, height, images, warp_maps) = prepare_warp_runtime(paths, transforms)?;
+    let stride = (width as usize) * 3;
+    let image_buffers = images
+        .iter()
+        .map(|img| img.as_raw().as_slice())
+        .collect::<Vec<_>>();
+
+    let mut out_raw = vec![0_u8; (width * height * 3) as usize];
+    out_raw
+        .par_chunks_mut(3)
+        .enumerate()
+        .for_each(|(idx, px)| {
+            let mut sum = [0.0_f32; 3];
+            let mut cnt = 0_u16;
+
+            for &frame_idx in indices {
+                let sample = warp_maps[frame_idx][idx];
+                if sample.x0 == INVALID_WARP_X {
+                    continue;
+                }
+
+                let p = sample_bilinear_from_warp(image_buffers[frame_idx], stride, &sample);
+                sum[0] += p[0];
+                sum[1] += p[1];
+                sum[2] += p[2];
+                cnt += 1;
             }
 
-            let c = cnt[idx] as f32;
-            out.put_pixel(
-                x,
-                y,
-                Rgb([
-                    (sum[idx][0] / c).clamp(0.0, 255.0) as u8,
-                    (sum[idx][1] / c).clamp(0.0, 255.0) as u8,
-                    (sum[idx][2] / c).clamp(0.0, 255.0) as u8,
-                ]),
-            );
-        }
-    }
+            if cnt == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                return;
+            }
 
-    Some(out)
+            let c = cnt as f32;
+            px[0] = (sum[0] / c).clamp(0.0, 255.0) as u8;
+            px[1] = (sum[1] / c).clamp(0.0, 255.0) as u8;
+            px[2] = (sum[2] / c).clamp(0.0, 255.0) as u8;
+        });
+
+    RgbImage::from_raw(width, height, out_raw)
 }
 
+/// 画素ごとに重み付き平均でスタックする内部実装。
 fn stack_images_weighted(
-    images: &[DynamicImage],
+    paths: &[PathBuf],
     transforms: &[SimilarityTransform],
     weights: &[f32],
 ) -> Option<RgbImage> {
-    if images.is_empty() || images.len() != transforms.len() || images.len() != weights.len() {
+    if paths.is_empty() || paths.len() != transforms.len() || paths.len() != weights.len() {
         return None;
     }
 
-    let width = images[0].width();
-    let height = images[0].height();
-    if images.iter().any(|img| img.width() != width || img.height() != height) {
-        return None;
-    }
+    let (width, height, images, warp_maps) = prepare_warp_runtime(paths, transforms)?;
+    let stride = (width as usize) * 3;
+    let image_buffers = images
+        .iter()
+        .map(|img| img.as_raw().as_slice())
+        .collect::<Vec<_>>();
 
-    let rgbs = images.iter().map(|img| img.to_rgb8()).collect::<Vec<_>>();
-    let mut sum = vec![[0.0_f32; 3]; (width * height) as usize];
-    let mut wsum = vec![0.0_f32; (width * height) as usize];
+    let mut out_raw = vec![0_u8; (width * height * 3) as usize];
+    out_raw
+        .par_chunks_mut(3)
+        .enumerate()
+        .for_each(|(idx, px)| {
+            let mut sum = [0.0_f32; 3];
+            let mut wsum = 0.0_f32;
 
-    for ((rgb, t), &w) in rgbs.iter().zip(transforms.iter()).zip(weights.iter()) {
-        if w <= 0.0 {
-            continue;
-        }
-        let det = t.a * t.a + t.b * t.b;
-        if det <= 1e-8 {
-            continue;
-        }
+            for frame_idx in 0..image_buffers.len() {
+                let w = weights[frame_idx];
+                if w <= 0.0 {
+                    continue;
+                }
 
-        for y in 0..height {
-            for x in 0..width {
-                let vx = x as f32 - t.tx;
-                let vy = y as f32 - t.ty;
-                let sx = (t.a * vx + t.b * vy) / det;
-                let sy = (-t.b * vx + t.a * vy) / det;
+                let sample = warp_maps[frame_idx][idx];
+                if sample.x0 == INVALID_WARP_X {
+                    continue;
+                }
 
-                let p = match sample_bilinear(rgb, sx, sy) {
-                    Some(v) => v,
-                    None => continue,
-                };
-
-                let idx = (y * width + x) as usize;
-                sum[idx][0] += p[0] * w;
-                sum[idx][1] += p[1] * w;
-                sum[idx][2] += p[2] * w;
-                wsum[idx] += w;
+                let p = sample_bilinear_from_warp(image_buffers[frame_idx], stride, &sample);
+                sum[0] += p[0] * w;
+                sum[1] += p[1] * w;
+                sum[2] += p[2] * w;
+                wsum += w;
             }
-        }
-    }
 
-    let mut out = RgbImage::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y * width + x) as usize;
-            if wsum[idx] <= 1e-8 {
-                out.put_pixel(x, y, Rgb([0, 0, 0]));
-                continue;
+            if wsum <= 1e-8 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                return;
             }
-            let w = wsum[idx];
-            out.put_pixel(
-                x,
-                y,
-                Rgb([
-                    (sum[idx][0] / w).clamp(0.0, 255.0) as u8,
-                    (sum[idx][1] / w).clamp(0.0, 255.0) as u8,
-                    (sum[idx][2] / w).clamp(0.0, 255.0) as u8,
-                ]),
-            );
-        }
-    }
 
-    Some(out)
+            px[0] = (sum[0] / wsum).clamp(0.0, 255.0) as u8;
+            px[1] = (sum[1] / wsum).clamp(0.0, 255.0) as u8;
+            px[2] = (sum[2] / wsum).clamp(0.0, 255.0) as u8;
+        });
+
+    RgbImage::from_raw(width, height, out_raw)
 }
 
+/// グレースケール画像を双線形補間でサンプリングする。
 fn sample_luma_bilinear(img: &image::GrayImage, x: f32, y: f32) -> Option<f32> {
     let w = img.width();
     let h = img.height();
@@ -949,48 +1022,34 @@ fn sample_luma_bilinear(img: &image::GrayImage, x: f32, y: f32) -> Option<f32> {
     Some(v0 * (1.0 - fy) + v1 * fy)
 }
 
-fn sigma_clip_mean_inplace(values: &mut Vec<f32>, sigma_k: f32, iterations: u32) -> Option<f32> {
-    if values.is_empty() {
-        return None;
-    }
+/// 画像群のサイズ整合を検証し、基準サイズを返す。
+fn validate_image_dimensions(paths: &[PathBuf]) -> Option<(u32, u32)> {
+    let first = paths.first()?;
+    let (width, height) = image_dimensions(first).ok()?;
 
-    for _ in 0..iterations {
-        if values.len() < 2 {
-            break;
-        }
-
-        let n = values.len() as f32;
-        let mean = values.iter().sum::<f32>() / n;
-        let var = values
-            .iter()
-            .map(|v| {
-                let d = *v - mean;
-                d * d
-            })
-            .sum::<f32>()
-            / n;
-        let std = var.sqrt();
-
-        if std <= 1e-6 {
-            break;
-        }
-
-        let before = values.len();
-        let limit = sigma_k * std;
-        values.retain(|v| (*v - mean).abs() <= limit);
-
-        if values.is_empty() || values.len() == before {
-            break;
+    for path in paths.iter().skip(1) {
+        let (w, h) = image_dimensions(path).ok()?;
+        if w != width || h != height {
+            return None;
         }
     }
 
-    if values.is_empty() {
-        None
-    } else {
-        Some(values.iter().sum::<f32>() / values.len() as f32)
-    }
+    Some((width, height))
 }
 
+/// 画像を RGB8 で読み込む。
+fn open_rgb_image(path: &PathBuf) -> Option<RgbImage> {
+    let img = ImageReader::open(path).ok()?.decode().ok()?;
+    Some(img.to_rgb8())
+}
+
+/// 画像をグレースケールで読み込む。
+fn open_luma_image(path: &PathBuf) -> Option<GrayImage> {
+    let img = ImageReader::open(path).ok()?.decode().ok()?;
+    Some(img.to_luma8())
+}
+
+/// 参照星と現在画像の局所ピークを対応付けてペアを返す。
 fn match_reference_stars_to_image(
     reference_luma: &image::GrayImage,
     current_luma: &image::GrayImage,
@@ -1005,6 +1064,7 @@ fn match_reference_stars_to_image(
     let r = search_radius as i32;
     let min_contrast = (min_peak * 0.18).max(0.02);
 
+    // 参照星の予測位置周辺を探索し、局所コントラスト最大のピークを対応点にする。
     for star in reference_stars.iter().take(2500) {
         let tx = star.x as f32;
         let ty = star.y as f32;
@@ -1068,7 +1128,9 @@ fn match_reference_stars_to_image(
     pairs
 }
 
+/// 3x3 近傍の重心でピーク位置をサブピクセル補正する。
 fn refine_peak_subpixel(luma: &image::GrayImage, x: i32, y: i32) -> (f32, f32) {
+    // 3x3 近傍の重心でピーク位置をサブピクセル補正する。
     let mut min_v = 1.0_f32;
     for ny in (y - 1)..=(y + 1) {
         for nx in (x - 1)..=(x + 1) {
@@ -1097,7 +1159,9 @@ fn refine_peak_subpixel(luma: &image::GrayImage, x: i32, y: i32) -> (f32, f32) {
     }
 }
 
+/// 相似変換の逆写像で出力座標を入力座標へ変換する。
 fn inverse_transform_point(t: SimilarityTransform, tx: f32, ty: f32) -> (f32, f32) {
+    // 相似変換の逆写像で、出力座標から入力座標へ戻す。
     let det = t.a * t.a + t.b * t.b;
     if det <= 1e-8 {
         return (tx, ty);
@@ -1110,57 +1174,11 @@ fn inverse_transform_point(t: SimilarityTransform, tx: f32, ty: f32) -> (f32, f3
     (sx, sy)
 }
 
-fn sample_bilinear(img: &RgbImage, x: f32, y: f32) -> Option<[f32; 3]> {
-    let w = img.width();
-    let h = img.height();
-
-    if x < 0.0 || y < 0.0 || x >= (w - 1) as f32 || y >= (h - 1) as f32 {
-        return None;
-    }
-
-    let x0 = x.floor() as u32;
-    let y0 = y.floor() as u32;
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
-
-    let fx = x - x0 as f32;
-    let fy = y - y0 as f32;
-
-    let p00 = img.get_pixel(x0, y0);
-    let p10 = img.get_pixel(x1, y0);
-    let p01 = img.get_pixel(x0, y1);
-    let p11 = img.get_pixel(x1, y1);
-
-    let mut out = [0.0_f32; 3];
-    for c in 0..3 {
-        let v00 = p00[c] as f32;
-        let v10 = p10[c] as f32;
-        let v01 = p01[c] as f32;
-        let v11 = p11[c] as f32;
-
-        let v0 = v00 * (1.0 - fx) + v10 * fx;
-        let v1 = v01 * (1.0 - fx) + v11 * fx;
-        out[c] = v0 * (1.0 - fy) + v1 * fy;
-    }
-
-    Some(out)
-}
-
-fn resized_for_detection(image: &DynamicImage, max_dimension: Option<u32>) -> DynamicImage {
-    match max_dimension {
-        Some(max_dim)
-            if max_dim > 0 && (image.width() > max_dim || image.height() > max_dim) =>
-        {
-            image.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
-        }
-        _ => image.clone(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ImageBuffer, Rgb};
+    use image::{DynamicImage, ImageBuffer, Rgb};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn median_translation_estimation_works() {
@@ -1226,13 +1244,29 @@ mod tests {
         let img1: DynamicImage = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 12, Rgb([10, 20, 30])));
         let img2: DynamicImage = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 12, Rgb([20, 30, 40])));
 
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("star_stack_test_{}", uniq));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let p1 = dir.join("a.png");
+        let p2 = dir.join("b.png");
+        img1.save(&p1).expect("save img1");
+        img2.save(&p2).expect("save img2");
+
         let out = stack_images_average(
-            &[img1, img2],
+            &[p1.clone(), p2.clone()],
             &[SimilarityTransform::identity(), SimilarityTransform::identity()],
         )
         .expect("stack should succeed");
 
         assert_eq!(out.width(), 16);
         assert_eq!(out.height(), 12);
+
+        let _ = std::fs::remove_file(p1);
+        let _ = std::fs::remove_file(p2);
+        let _ = std::fs::remove_dir(dir);
     }
 }

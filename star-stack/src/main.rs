@@ -2,17 +2,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
-use detection_ground::detect_ground_mask_multi_with_max_dimension;
-use image::ImageReader;
+use image::{image_dimensions, GrayImage, ImageReader};
+use serde::Deserialize;
 use star_stack::{
-    composite_sky_and_ground, detect_stars_for_stack, estimate_frame_metrics,
+    composite_sky_and_ground, estimate_frame_metrics_from_luma,
     estimate_similarity_from_reference_stars, stack_images_average, stack_images_max,
     stack_images_median_approx, stack_images_percentile_mix, stack_images_sigma_clip,
     stack_images_sigma_clip_mean, stack_images_trimmed_mean, stack_images_weighted_mean,
-    SimilarityTransform, StackConfig,
+    SimilarityTransform,
 };
+use star_detection::StarDetection;
 
-#[derive(Clone, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum StackMode {
     Average,
     SigmaClip,
@@ -24,10 +25,15 @@ enum StackMode {
     WeightedMean,
 }
 
-#[derive(Clone, Debug, ValueEnum)]
-enum ReferenceMode {
-    First,
-    Median,
+fn stack_mode_uses_metrics(mode: StackMode) -> bool {
+    matches!(
+        mode,
+        StackMode::Mean
+            | StackMode::Median
+            | StackMode::Percentile
+            | StackMode::SigmaClipMean
+            | StackMode::WeightedMean
+    )
 }
 
 #[derive(Parser, Debug)]
@@ -39,24 +45,6 @@ struct Args {
 
     #[arg(help = "Output composited image path")]
     output: String,
-
-    #[arg(long, default_value_t = 1536)]
-    max_dimension: u32,
-
-    #[arg(long, default_value_t = 1.0)]
-    sigma_small: f32,
-
-    #[arg(long, default_value_t = 2.2)]
-    sigma_large: f32,
-
-    #[arg(long, default_value_t = 0.03)]
-    threshold: f32,
-
-    #[arg(long, default_value_t = 4)]
-    min_distance: u32,
-
-    #[arg(long, default_value_t = 24.0)]
-    max_match_distance: f32,
 
     #[arg(long, default_value_t = 10)]
     max_images: usize,
@@ -97,63 +85,60 @@ struct Args {
     #[arg(long, value_enum, default_value_t = StackMode::Mean)]
     ground_stack_mode: StackMode,
 
-    #[arg(long, value_enum, default_value_t = ReferenceMode::First)]
-    reference_mode: ReferenceMode,
+    #[arg(long, help = "Reference image path (must be included in input images)")]
+    reference_image: String,
+
+    #[arg(long, help = "JSON path for reference stars")]
+    reference_stars: String,
 
     #[arg(long, default_value_t = 5)]
     ground_feather: u32,
 
-    #[arg(long, help = "Optional path to save detected ground mask")]
-    save_ground_mask: Option<String>,
+    #[arg(long, help = "Path to an externally prepared ground mask")]
+    ground_mask: String,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    if args.sigma_small >= args.sigma_large {
-        return Err("sigma_small must be less than sigma_large".into());
-    }
-
+    // 重い処理に入る前に、入力セットの条件を確認する。
     let paths = collect_images(&args.input_dir, args.max_images)?;
     if paths.len() < 2 {
         return Err("Need at least 2 images for stacking".into());
     }
 
-    let mut images = Vec::with_capacity(paths.len());
+    let reference_index = find_reference_index(&paths, &args.reference_image)?;
+
+    let (w, h) = image_dimensions(&paths[reference_index])?;
     for p in &paths {
-        let img = ImageReader::open(p)?.decode()?;
-        images.push(img);
+        let (pw, ph) = image_dimensions(p)?;
+        if pw != w || ph != h {
+            return Err("All input images must have the same dimensions".into());
+        }
     }
 
-    let w = images[0].width();
-    let h = images[0].height();
-    if images.iter().any(|img| img.width() != w || img.height() != h) {
-        return Err("All input images must have the same dimensions".into());
-    }
+    let (reference_width, reference_height) = (w, h);
 
-    let cfg = StackConfig {
-        max_dimension: Some(args.max_dimension),
-        sigma_small: args.sigma_small,
-        sigma_large: args.sigma_large,
-        threshold: args.threshold,
-        min_distance: args.min_distance,
-        max_match_distance: args.max_match_distance,
-    };
+    let reference_stars = load_reference_stars_json(
+        &args.reference_stars,
+        reference_width,
+        reference_height,
+    )?;
+    println!(
+        "[{}] {} reference stars",
+        reference_index,
+        reference_stars.len()
+    );
 
-    let reference_index = match args.reference_mode {
-        ReferenceMode::First => 0,
-        ReferenceMode::Median => images.len() / 2,
-    };
+    let luma_images = load_luma_images(&paths)?;
 
-    let reference_image = &images[reference_index];
-    let reference_stars = detect_stars_for_stack(reference_image, &cfg);
-    println!("[{}] {} reference stars", reference_index, reference_stars.len());
+    // 選択した基準フレームに対する空側の位置合わせ変換を推定する。
+    let mut transforms = vec![SimilarityTransform::identity(); paths.len()];
 
-    let mut transforms = vec![SimilarityTransform::identity(); images.len()];
-
+    let reference_image = &luma_images[reference_index];
     let mut prior = SimilarityTransform::identity();
-    for i in (reference_index + 1)..images.len() {
-        let img = &images[i];
+    for i in (reference_index + 1)..paths.len() {
+        let img = &luma_images[i];
         let t = estimate_similarity_from_reference_stars(
             reference_image,
             img,
@@ -172,7 +157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     prior = SimilarityTransform::identity();
     for i in (0..reference_index).rev() {
-        let img = &images[i];
+        let img = &luma_images[i];
         let t = estimate_similarity_from_reference_stars(
             reference_image,
             img,
@@ -189,91 +174,159 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prior = t;
     }
 
-    let metrics = estimate_frame_metrics(&images, &transforms, &reference_stars)
-        .ok_or("Failed to compute frame metrics")?;
+    let metrics = if stack_mode_uses_metrics(args.stack_mode) {
+        Some(
+            estimate_frame_metrics_from_luma(&luma_images, &transforms, &reference_stars)
+                .ok_or("Failed to compute frame metrics")?,
+        )
+    } else {
+        None
+    };
 
-    let ground_transforms = vec![SimilarityTransform::identity(); images.len()];
-    let ground_metrics = estimate_frame_metrics(&images, &ground_transforms, &reference_stars)
-        .ok_or("Failed to compute ground frame metrics")?;
+    // 地上スタックは恒等変換を使い、地上物の安定性を保つ。
+    let ground_transforms = vec![SimilarityTransform::identity(); paths.len()];
+    let ground_metrics = if stack_mode_uses_metrics(args.ground_stack_mode) {
+        Some(
+            estimate_frame_metrics_from_luma(&luma_images, &ground_transforms, &reference_stars)
+                .ok_or("Failed to compute ground frame metrics")?,
+        )
+    } else {
+        None
+    };
 
-    let ground_mask = detect_ground_mask_multi_with_max_dimension(&images, args.max_dimension);
-    if let Some(path) = &args.save_ground_mask {
-        if let Some(parent) = Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        ground_mask.save(path)?;
-        println!("Saved ground mask to {}", path);
+    // 外部で用意した空/地上マスクを読み込む。
+    let ground_mask = ImageReader::open(&args.ground_mask)?.decode()?.into_luma8();
+    if ground_mask.width() != reference_width || ground_mask.height() != reference_height {
+        return Err(format!(
+            "Ground mask dimensions must match reference image: mask={}x{}, reference={}x{}",
+            ground_mask.width(),
+            ground_mask.height(),
+            reference_width,
+            reference_height
+        )
+        .into());
     }
+    println!("Loaded ground mask from {}", args.ground_mask);
 
+    // 空は星合わせ後にスタックする。
     let sky_stack = match args.stack_mode {
-        StackMode::Average => stack_images_average(&images, &transforms),
+        StackMode::Average => stack_images_average(&paths, &transforms),
         StackMode::SigmaClip => {
-            stack_images_sigma_clip(&images, &transforms, args.sigma_clip_k, args.sigma_clip_iters)
+            stack_images_sigma_clip(&paths, &transforms, args.sigma_clip_k, args.sigma_clip_iters)
         }
-        StackMode::Mean => stack_images_trimmed_mean(&images, &transforms, &metrics, args.trim_ratio),
+        StackMode::Mean => stack_images_trimmed_mean(
+            &paths,
+            &transforms,
+            metrics
+                .as_ref()
+                .expect("internal error: sky metrics missing for selected stack_mode"),
+            args.trim_ratio,
+        ),
         StackMode::Median => {
-            stack_images_median_approx(&images, &transforms, &metrics, args.middle_ratio)
+            stack_images_median_approx(
+                &paths,
+                &transforms,
+                metrics
+                    .as_ref()
+                    .expect("internal error: sky metrics missing for selected stack_mode"),
+                args.middle_ratio,
+            )
         }
-        StackMode::Max => stack_images_max(&images, &transforms),
+        StackMode::Max => stack_images_max(&paths, &transforms),
         StackMode::Percentile => {
             stack_images_percentile_mix(
-                &images,
+                &paths,
                 &transforms,
-                &metrics,
+                metrics
+                    .as_ref()
+                    .expect("internal error: sky metrics missing for selected stack_mode"),
                 args.percentile_p,
                 args.trim_ratio,
             )
         }
         StackMode::SigmaClipMean => {
-            stack_images_sigma_clip_mean(&images, &transforms, &metrics, args.sigma_score_k)
+            stack_images_sigma_clip_mean(
+                &paths,
+                &transforms,
+                metrics
+                    .as_ref()
+                    .expect("internal error: sky metrics missing for selected stack_mode"),
+                args.sigma_score_k,
+            )
         }
         StackMode::WeightedMean => stack_images_weighted_mean(
-            &images,
+            &paths,
             &transforms,
-            &metrics,
+            metrics
+                .as_ref()
+                .expect("internal error: sky metrics missing for selected stack_mode"),
             args.weight_beta,
             args.weight_gamma,
         ),
     }
     .ok_or("Sky stacking failed due to inconsistent inputs/mode parameters")?;
 
+    // 地上は星合わせなしでスタックする。
     let ground_stack = match args.ground_stack_mode {
-        StackMode::Average => stack_images_average(&images, &ground_transforms),
+        StackMode::Average => stack_images_average(&paths, &ground_transforms),
         StackMode::SigmaClip => {
-            stack_images_sigma_clip(&images, &ground_transforms, args.sigma_clip_k, args.sigma_clip_iters)
+            stack_images_sigma_clip(&paths, &ground_transforms, args.sigma_clip_k, args.sigma_clip_iters)
         }
-        StackMode::Mean => stack_images_trimmed_mean(&images, &ground_transforms, &ground_metrics, args.trim_ratio),
+        StackMode::Mean => stack_images_trimmed_mean(
+            &paths,
+            &ground_transforms,
+            ground_metrics
+                .as_ref()
+                .expect("internal error: ground metrics missing for selected ground_stack_mode"),
+            args.trim_ratio,
+        ),
         StackMode::Median => {
-            stack_images_median_approx(&images, &ground_transforms, &ground_metrics, args.middle_ratio)
+            stack_images_median_approx(
+                &paths,
+                &ground_transforms,
+                ground_metrics
+                    .as_ref()
+                    .expect("internal error: ground metrics missing for selected ground_stack_mode"),
+                args.middle_ratio,
+            )
         }
-        StackMode::Max => stack_images_max(&images, &ground_transforms),
+        StackMode::Max => stack_images_max(&paths, &ground_transforms),
         StackMode::Percentile => {
             stack_images_percentile_mix(
-                &images,
+                &paths,
                 &ground_transforms,
-                &ground_metrics,
+                ground_metrics
+                    .as_ref()
+                    .expect("internal error: ground metrics missing for selected ground_stack_mode"),
                 args.percentile_p,
                 args.trim_ratio,
             )
         }
         StackMode::SigmaClipMean => {
-            stack_images_sigma_clip_mean(&images, &ground_transforms, &ground_metrics, args.sigma_score_k)
+            stack_images_sigma_clip_mean(
+                &paths,
+                &ground_transforms,
+                ground_metrics
+                    .as_ref()
+                    .expect("internal error: ground metrics missing for selected ground_stack_mode"),
+                args.sigma_score_k,
+            )
         }
         StackMode::WeightedMean => stack_images_weighted_mean(
-            &images,
+            &paths,
             &ground_transforms,
-            &ground_metrics,
+            ground_metrics
+                .as_ref()
+                .expect("internal error: ground metrics missing for selected ground_stack_mode"),
             args.weight_beta,
             args.weight_gamma,
         ),
     }
     .ok_or("Ground stacking failed due to inconsistent inputs/mode parameters")?;
 
+    // マスク境界をフェザーしつつ空と地上の結果を合成する。
     let stacked = composite_sky_and_ground(&sky_stack, &ground_stack, &ground_mask, args.ground_feather)
         .ok_or("Failed compositing sky and ground")?;
-
     if let Some(parent) = Path::new(&args.output).parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -287,6 +340,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn collect_images(dir: &str, max_images: usize) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    // 一般的な写真形式のみを対象にし、順序を安定化するためにソートする。
     let mut files = fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -307,4 +361,75 @@ fn collect_images(dir: &str, max_images: usize) -> Result<Vec<PathBuf>, Box<dyn 
     }
 
     Ok(files)
+}
+
+fn load_luma_images(paths: &[PathBuf]) -> Result<Vec<GrayImage>, Box<dyn std::error::Error>> {
+    paths
+        .iter()
+        .map(|p| {
+            Ok(ImageReader::open(p)?
+                .decode()?
+                .into_luma8())
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct StarDetectionJson {
+    x: u32,
+    y: u32,
+    response: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ReferenceStarsFile {
+    Array(Vec<StarDetectionJson>),
+    Wrapped { stars: Vec<StarDetectionJson> },
+}
+
+fn find_reference_index(
+    paths: &[PathBuf],
+    reference_image_path: &str,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let target = fs::canonicalize(reference_image_path)?;
+
+    for (idx, p) in paths.iter().enumerate() {
+        if let Ok(canonical) = fs::canonicalize(p) {
+            if canonical == target {
+                return Ok(idx);
+            }
+        }
+    }
+
+    Err(format!(
+        "reference_image not found in selected input set: {}",
+        reference_image_path
+    )
+    .into())
+}
+
+fn load_reference_stars_json(
+    path: &str,
+    width: u32,
+    height: u32,
+) -> Result<Vec<StarDetection>, Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(path)?;
+    let parsed: ReferenceStarsFile = serde_json::from_str(&raw)?;
+
+    let stars = match parsed {
+        ReferenceStarsFile::Array(v) => v,
+        ReferenceStarsFile::Wrapped { stars } => stars,
+    };
+
+    let out = stars
+        .into_iter()
+        .map(|s| StarDetection {
+            x: s.x.min(width.saturating_sub(1)),
+            y: s.y.min(height.saturating_sub(1)),
+            response: s.response.unwrap_or(1.0),
+        })
+        .collect::<Vec<_>>();
+
+    Ok(out)
 }

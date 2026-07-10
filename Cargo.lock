@@ -3397,6 +3397,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "image",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3406,6 +3408,9 @@ dependencies = [
  "clap",
  "detection-ground",
  "image",
+ "rayon",
+ "serde",
+ "serde_json",
  "star-detection",
 ]
 

@@ -2,13 +2,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
-use image::{image_dimensions, ImageReader};
+use image::{image_dimensions, GrayImage, ImageReader};
 use serde::Deserialize;
 use star_stack::{
-    composite_sky_and_ground, estimate_frame_metrics, estimate_similarity_from_reference_stars,
-    stack_images_average, stack_images_max, stack_images_median_approx,
-    stack_images_percentile_mix, stack_images_sigma_clip, stack_images_sigma_clip_mean,
-    stack_images_trimmed_mean, stack_images_weighted_mean, SimilarityTransform,
+    composite_sky_and_ground, estimate_frame_metrics_from_luma,
+    estimate_similarity_from_reference_stars, stack_images_average, stack_images_max,
+    stack_images_median_approx, stack_images_percentile_mix, stack_images_sigma_clip,
+    stack_images_sigma_clip_mean, stack_images_trimmed_mean, stack_images_weighted_mean,
+    SimilarityTransform,
 };
 use star_detection::StarDetection;
 
@@ -116,8 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let (reference_width, reference_height) =
-    ImageReader::open(&paths[reference_index])?.into_dimensions()?;
+    let (reference_width, reference_height) = (w, h);
 
     let reference_stars = load_reference_stars_json(
         &args.reference_stars,
@@ -130,20 +130,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         reference_stars.len()
     );
 
+    let luma_images = load_luma_images(&paths)?;
+
     // 選択した基準フレームに対する空側の位置合わせ変換を推定する。
     let mut transforms = vec![SimilarityTransform::identity(); paths.len()];
 
-    let reference_image = ImageReader::open(&paths[reference_index])?
-    .decode()?
-    .into_luma8();
+    let reference_image = &luma_images[reference_index];
     let mut prior = SimilarityTransform::identity();
     for i in (reference_index + 1)..paths.len() {
-        let img = ImageReader::open(&paths[i])?
-        .decode()?
-        .into_luma8();
+        let img = &luma_images[i];
         let t = estimate_similarity_from_reference_stars(
-            &reference_image,
-            &img,
+            reference_image,
+            img,
             &reference_stars,
             prior,
             args.search_radius,
@@ -159,10 +157,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     prior = SimilarityTransform::identity();
     for i in (0..reference_index).rev() {
-        let img = ImageReader::open(&paths[i])?.decode()?.to_luma8();
+        let img = &luma_images[i];
         let t = estimate_similarity_from_reference_stars(
-            &reference_image,
-            &img,
+            reference_image,
+            img,
             &reference_stars,
             prior,
             args.search_radius,
@@ -178,7 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let metrics = if stack_mode_uses_metrics(args.stack_mode) {
         Some(
-            estimate_frame_metrics(&paths, &transforms, &reference_stars)
+            estimate_frame_metrics_from_luma(&luma_images, &transforms, &reference_stars)
                 .ok_or("Failed to compute frame metrics")?,
         )
     } else {
@@ -189,7 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ground_transforms = vec![SimilarityTransform::identity(); paths.len()];
     let ground_metrics = if stack_mode_uses_metrics(args.ground_stack_mode) {
         Some(
-            estimate_frame_metrics(&paths, &ground_transforms, &reference_stars)
+            estimate_frame_metrics_from_luma(&luma_images, &ground_transforms, &reference_stars)
                 .ok_or("Failed to compute ground frame metrics")?,
         )
     } else {
@@ -198,13 +196,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 外部で用意した空/地上マスクを読み込む。
     let ground_mask = ImageReader::open(&args.ground_mask)?.decode()?.into_luma8();
-    if ground_mask.width() != reference_image.width() || ground_mask.height() != reference_image.height() {
+    if ground_mask.width() != reference_width || ground_mask.height() != reference_height {
         return Err(format!(
             "Ground mask dimensions must match reference image: mask={}x{}, reference={}x{}",
             ground_mask.width(),
             ground_mask.height(),
-            reference_image.width(),
-            reference_image.height()
+            reference_width,
+            reference_height
         )
         .into());
     }
@@ -363,6 +361,17 @@ fn collect_images(dir: &str, max_images: usize) -> Result<Vec<PathBuf>, Box<dyn 
     }
 
     Ok(files)
+}
+
+fn load_luma_images(paths: &[PathBuf]) -> Result<Vec<GrayImage>, Box<dyn std::error::Error>> {
+    paths
+        .iter()
+        .map(|p| {
+            Ok(ImageReader::open(p)?
+                .decode()?
+                .into_luma8())
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]

@@ -290,7 +290,6 @@ pub fn stack_images_sigma_clip(
     }
 
     let (width, height) = validate_image_dimensions(paths)?;
-    let mut out = RgbImage::new(width, height);
     let images = load_rgb_images(paths)?;
     let warp_maps = transforms
         .iter()
@@ -322,7 +321,7 @@ pub fn stack_images_sigma_clip(
 
                 for frame_idx in 0..image_buffers.len() {
                     let sample = warp_maps[frame_idx][idx];
-                    if !sample.valid {
+                    if sample.x0 == INVALID_WARP_X {
                         continue;
                     }
 
@@ -359,22 +358,17 @@ pub fn stack_images_sigma_clip(
             });
     }
 
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y * width + x) as usize;
-            out.put_pixel(
-                x,
-                y,
-                Rgb([
-                    mean[idx][0].clamp(0.0, 255.0) as u8,
-                    mean[idx][1].clamp(0.0, 255.0) as u8,
-                    mean[idx][2].clamp(0.0, 255.0) as u8,
-                ]),
-            );
-        }
-    }
+    let mut out_raw = vec![0_u8; (width * height * 3) as usize];
+    out_raw
+        .par_chunks_mut(3)
+        .enumerate()
+        .for_each(|(idx, px)| {
+            px[0] = mean[idx][0].clamp(0.0, 255.0) as u8;
+            px[1] = mean[idx][1].clamp(0.0, 255.0) as u8;
+            px[2] = mean[idx][2].clamp(0.0, 255.0) as u8;
+        });
 
-    Some(out)
+    RgbImage::from_raw(width, height, out_raw)
 }
 
 #[derive(Clone, Copy)]
@@ -383,17 +377,17 @@ struct WarpSample {
     y0: u32,
     fx: f32,
     fy: f32,
-    valid: bool,
 }
+
+const INVALID_WARP_X: u32 = u32::MAX;
 
 fn build_warp_map(width: u32, height: u32, t: SimilarityTransform) -> Vec<WarpSample> {
     let n_pix = (width * height) as usize;
     let invalid = WarpSample {
-        x0: 0,
+        x0: INVALID_WARP_X,
         y0: 0,
         fx: 0.0,
         fy: 0.0,
-        valid: false,
     };
 
     if width < 2 || height < 2 {
@@ -422,8 +416,8 @@ fn build_warp_map(width: u32, height: u32, t: SimilarityTransform) -> Vec<WarpSa
     for y in 0..height {
         let mut sx = row_sx;
         let mut sy = row_sy;
-        for x in 0..width {
-            let idx = (y * width + x) as usize;
+        let mut idx = (y * width) as usize;
+        for _ in 0..width {
             if sx >= 0.0 && sy >= 0.0 && sx < max_x && sy < max_y {
                 let x0 = sx.floor() as u32;
                 let y0 = sy.floor() as u32;
@@ -432,12 +426,12 @@ fn build_warp_map(width: u32, height: u32, t: SimilarityTransform) -> Vec<WarpSa
                     y0,
                     fx: sx - x0 as f32,
                     fy: sy - y0 as f32,
-                    valid: true,
                 };
             }
 
             sx += dsx_dx;
             sy += dsy_dx;
+            idx += 1;
         }
 
         row_sx += dsx_dy;
@@ -507,51 +501,76 @@ pub fn estimate_frame_metrics(
     transforms: &[SimilarityTransform],
     reference_stars: &[StarDetection],
 ) -> Option<Vec<FrameMetrics>> {
-    if paths.is_empty() || paths.len() != transforms.len() {
+    let luma_images = paths
+        .iter()
+        .map(open_luma_image)
+        .collect::<Option<Vec<_>>>()?;
+
+    estimate_frame_metrics_from_luma(&luma_images, transforms, reference_stars)
+}
+
+pub fn estimate_frame_metrics_from_luma(
+    luma_images: &[GrayImage],
+    transforms: &[SimilarityTransform],
+    reference_stars: &[StarDetection],
+) -> Option<Vec<FrameMetrics>> {
+    if luma_images.is_empty() || luma_images.len() != transforms.len() {
+        return None;
+    }
+
+    let (width, height) = {
+        let first = luma_images.first()?;
+        (first.width(), first.height())
+    };
+    if luma_images
+        .iter()
+        .skip(1)
+        .any(|img| img.width() != width || img.height() != height)
+    {
         return None;
     }
 
     // 全体輝度スコアと参照星位置の輝度スコアを併用してフレーム品質を表す。
-    let mut out = Vec::with_capacity(paths.len());
-    for (path, t) in paths.iter().zip(transforms.iter()) {
-        let luma = open_luma_image(path)?;
-        let step_x = (luma.width() / 128).max(1);
-        let step_y = (luma.height() / 128).max(1);
+    luma_images
+        .par_iter()
+        .zip(transforms.par_iter())
+        .map(|(luma, t)| {
+            let step_x = (luma.width() / 128).max(1);
+            let step_y = (luma.height() / 128).max(1);
 
-        let mut sum = 0.0_f32;
-        let mut n = 0_u32;
-        let mut y = 0;
-        while y < luma.height() {
-            let mut x = 0;
-            while x < luma.width() {
-                sum += luma.get_pixel(x, y)[0] as f32 / 255.0;
-                n += 1;
-                x += step_x;
+            let mut sum = 0.0_f32;
+            let mut n = 0_u32;
+            let mut y = 0;
+            while y < luma.height() {
+                let mut x = 0;
+                while x < luma.width() {
+                    sum += luma.get_pixel(x, y)[0] as f32 / 255.0;
+                    n += 1;
+                    x += step_x;
+                }
+                y += step_y;
             }
-            y += step_y;
-        }
 
-        let score = if n > 0 { sum / n as f32 } else { 0.0 };
+            let score = if n > 0 { sum / n as f32 } else { 0.0 };
 
-        let mut star_sum = 0.0_f32;
-        let mut star_n = 0_u32;
-        for s in reference_stars.iter().take(3000) {
-            let (sx, sy) = inverse_transform_point(*t, s.x as f32, s.y as f32);
-            if let Some(v) = sample_luma_bilinear(&luma, sx, sy) {
-                star_sum += v;
-                star_n += 1;
+            let mut star_sum = 0.0_f32;
+            let mut star_n = 0_u32;
+            for s in reference_stars.iter().take(3000) {
+                let (sx, sy) = inverse_transform_point(*t, s.x as f32, s.y as f32);
+                if let Some(v) = sample_luma_bilinear(&luma, sx, sy) {
+                    star_sum += v;
+                    star_n += 1;
+                }
             }
-        }
-        let star_score = if star_n > 0 {
-            star_sum / star_n as f32
-        } else {
-            0.0
-        };
+            let star_score = if star_n > 0 {
+                star_sum / star_n as f32
+            } else {
+                0.0
+            };
 
-        out.push(FrameMetrics { score, star_score });
-    }
-
-    Some(out)
+            Some(FrameMetrics { score, star_score })
+        })
+        .collect()
 }
 
 /// スコア両端を除外したフレーム群で平均スタックする。
@@ -604,48 +623,38 @@ pub fn stack_images_max(
         return None;
     }
 
-    let (width, height) = validate_image_dimensions(paths)?;
-    let mut out = RgbImage::new(width, height);
+    let (width, height, images, warp_maps) = prepare_warp_runtime(paths, transforms)?;
+    let stride = (width as usize) * 3;
+    let image_buffers = images
+        .iter()
+        .map(|img| img.as_raw().as_slice())
+        .collect::<Vec<_>>();
 
-    for y in 0..height {
-        for x in 0..width {
+    let mut out_raw = vec![0_u8; (width * height * 3) as usize];
+    out_raw
+        .par_chunks_mut(3)
+        .enumerate()
+        .for_each(|(idx, px)| {
             let mut best = [0.0_f32; 3];
 
-            for (path, t) in paths.iter().zip(transforms.iter()) {
-                let rgb = open_rgb_image(path)?;
-                let det = t.a * t.a + t.b * t.b;
-                if det <= 1e-8 {
+            for frame_idx in 0..image_buffers.len() {
+                let sample = warp_maps[frame_idx][idx];
+                if sample.x0 == INVALID_WARP_X {
                     continue;
                 }
 
-                let vx = x as f32 - t.tx;
-                let vy = y as f32 - t.ty;
-                let sx = (t.a * vx + t.b * vy) / det;
-                let sy = (-t.b * vx + t.a * vy) / det;
-
-                let p = match sample_bilinear(&rgb, sx, sy) {
-                    Some(v) => v,
-                    None => continue,
-                };
-
+                let p = sample_bilinear_from_warp(image_buffers[frame_idx], stride, &sample);
                 best[0] = best[0].max(p[0]);
                 best[1] = best[1].max(p[1]);
                 best[2] = best[2].max(p[2]);
             }
 
-            out.put_pixel(
-                x,
-                y,
-                Rgb([
-                    best[0].clamp(0.0, 255.0) as u8,
-                    best[1].clamp(0.0, 255.0) as u8,
-                    best[2].clamp(0.0, 255.0) as u8,
-                ]),
-            );
-        }
-    }
+            px[0] = best[0].clamp(0.0, 255.0) as u8;
+            px[1] = best[1].clamp(0.0, 255.0) as u8;
+            px[2] = best[2].clamp(0.0, 255.0) as u8;
+        });
 
-    Some(out)
+    RgbImage::from_raw(width, height, out_raw)
 }
 
 /// トリム平均と最大値を混合してパーセンタイル風の見た目を作る。
@@ -901,7 +910,7 @@ fn stack_images_average_on_indices(
 
             for &frame_idx in indices {
                 let sample = warp_maps[frame_idx][idx];
-                if !sample.valid {
+                if sample.x0 == INVALID_WARP_X {
                     continue;
                 }
 
@@ -960,7 +969,7 @@ fn stack_images_weighted(
                 }
 
                 let sample = warp_maps[frame_idx][idx];
-                if !sample.valid {
+                if sample.x0 == INVALID_WARP_X {
                     continue;
                 }
 
@@ -1163,44 +1172,6 @@ fn inverse_transform_point(t: SimilarityTransform, tx: f32, ty: f32) -> (f32, f3
     let sx = (t.a * vx + t.b * vy) / det;
     let sy = (-t.b * vx + t.a * vy) / det;
     (sx, sy)
-}
-
-/// RGB 画像を双線形補間でサンプリングする。
-fn sample_bilinear(img: &RgbImage, x: f32, y: f32) -> Option<[f32; 3]> {
-    let w = img.width();
-    let h = img.height();
-
-    if x < 0.0 || y < 0.0 || x >= (w - 1) as f32 || y >= (h - 1) as f32 {
-        return None;
-    }
-
-    // RGB の双線形補間サンプリング。
-    let x0 = x.floor() as u32;
-    let y0 = y.floor() as u32;
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
-
-    let fx = x - x0 as f32;
-    let fy = y - y0 as f32;
-
-    let p00 = img.get_pixel(x0, y0);
-    let p10 = img.get_pixel(x1, y0);
-    let p01 = img.get_pixel(x0, y1);
-    let p11 = img.get_pixel(x1, y1);
-
-    let mut out = [0.0_f32; 3];
-    for c in 0..3 {
-        let v00 = p00[c] as f32;
-        let v10 = p10[c] as f32;
-        let v01 = p01[c] as f32;
-        let v11 = p11[c] as f32;
-
-        let v0 = v00 * (1.0 - fx) + v10 * fx;
-        let v1 = v01 * (1.0 - fx) + v11 * fx;
-        out[c] = v0 * (1.0 - fy) + v1 * fy;
-    }
-
-    Some(out)
 }
 
 #[cfg(test)]

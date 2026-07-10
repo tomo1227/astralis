@@ -24,11 +24,11 @@ log:
 
 .PHONY: sd_test
 sd_test:
-	cargo run -p star-detection -- testdata/aaa.jpg tmp/aaa.jpg --max-dimension 36
+	cargo run -p star-detection -- testdata/stack/img1.jpg tmp/aaa.jpg --max-dimension 1536 --output-json tmp/stars.json
 
 .PHONY: ss_test
 ss_test:
-	cargo run -p star-stack -- testdata tmp/stacked-testdata.jpg --max-dimension 1536 --max-images 5 --stack-mode sigma-clip --reference-mode median
+	cargo run -p star-stack -- testdata/stack tmp/stacked-testdata.jpg --reference-image testdata/stack/img1.jpg --reference-stars tmp/stars.json --max-dimension 1536 --save-ground-mask tmp/gorund.png --max-images 5 --stack-mode sigma-clip
 
 .PHONY: dg_test
 dg_test:
@@ -44,4 +44,4 @@ ground_mask_multi_test:
 
 .PHONY: ss_composite_test
 ss_composite_test:
-	cargo run -p star-stack -- testdata tmp/stacked-composite.jpg --max-dimension 1536 --max-images 5 --stack-mode sigma-clip --ground-stack-mode mean --reference-mode median --save-ground-mask tmp/ground-mask.png
+	cargo run -p star-stack -- testdata/stack tmp/stacked-composite.jpg --reference-image testdata/stack/img1.jpg --reference-stars tmp/stars.json --max-dimension 1536 --max-images 5 --stack-mode sigma-clip --ground-stack-mode mean --save-ground-mask tmp/ground-mask.png

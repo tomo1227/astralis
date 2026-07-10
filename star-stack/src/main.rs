@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, ValueEnum};
 use detection_ground::detect_ground_mask_with_max_dimension;
 use image::ImageReader;
+use serde::Deserialize;
 use star_stack::{
-    composite_sky_and_ground, detect_stars_for_stack, estimate_frame_metrics,
-    estimate_similarity_from_reference_stars, stack_images_average, stack_images_max,
-    stack_images_median_approx, stack_images_percentile_mix, stack_images_sigma_clip,
-    stack_images_sigma_clip_mean, stack_images_trimmed_mean, stack_images_weighted_mean,
-    SimilarityTransform, StackConfig,
+    composite_sky_and_ground, estimate_frame_metrics, estimate_similarity_from_reference_stars,
+    stack_images_average, stack_images_max, stack_images_median_approx,
+    stack_images_percentile_mix, stack_images_sigma_clip, stack_images_sigma_clip_mean,
+    stack_images_trimmed_mean, stack_images_weighted_mean, SimilarityTransform,
 };
+use star_detection::StarDetection;
 
 #[derive(Clone, Debug, ValueEnum)]
 enum StackMode {
@@ -22,12 +23,6 @@ enum StackMode {
     Percentile,
     SigmaClipMean,
     WeightedMean,
-}
-
-#[derive(Clone, Debug, ValueEnum)]
-enum ReferenceMode {
-    First,
-    Median,
 }
 
 #[derive(Parser, Debug)]
@@ -42,21 +37,6 @@ struct Args {
 
     #[arg(long, default_value_t = 1536)]
     max_dimension: u32,
-
-    #[arg(long, default_value_t = 1.0)]
-    sigma_small: f32,
-
-    #[arg(long, default_value_t = 2.2)]
-    sigma_large: f32,
-
-    #[arg(long, default_value_t = 0.03)]
-    threshold: f32,
-
-    #[arg(long, default_value_t = 4)]
-    min_distance: u32,
-
-    #[arg(long, default_value_t = 24.0)]
-    max_match_distance: f32,
 
     #[arg(long, default_value_t = 10)]
     max_images: usize,
@@ -97,8 +77,11 @@ struct Args {
     #[arg(long, value_enum, default_value_t = StackMode::Mean)]
     ground_stack_mode: StackMode,
 
-    #[arg(long, value_enum, default_value_t = ReferenceMode::First)]
-    reference_mode: ReferenceMode,
+    #[arg(long, help = "Reference image path (must be included in input images)")]
+    reference_image: String,
+
+    #[arg(long, help = "JSON path for reference stars")]
+    reference_stars: String,
 
     #[arg(long, default_value_t = 5)]
     ground_feather: u32,
@@ -109,11 +92,6 @@ struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-
-    // 検出パラメータの前提関係を先に検証する。
-    if args.sigma_small >= args.sigma_large {
-        return Err("sigma_small must be less than sigma_large".into());
-    }
 
     // 重い処理に入る前に、入力セットの条件を確認する。
     let paths = collect_images(&args.input_dir, args.max_images)?;
@@ -133,23 +111,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("All input images must have the same dimensions".into());
     }
 
-    let cfg = StackConfig {
-        max_dimension: Some(args.max_dimension),
-        sigma_small: args.sigma_small,
-        sigma_large: args.sigma_large,
-        threshold: args.threshold,
-        min_distance: args.min_distance,
-        max_match_distance: args.max_match_distance,
-    };
-
-    let reference_index = match args.reference_mode {
-        ReferenceMode::First => 0,
-        ReferenceMode::Median => images.len() / 2,
-    };
+    let reference_index = find_reference_index(&paths, &args.reference_image)?;
 
     let reference_image = &images[reference_index];
-    let reference_stars = detect_stars_for_stack(reference_image, &cfg);
-    println!("[{}] {} reference stars", reference_index, reference_stars.len());
+    let reference_stars = load_reference_stars_json(
+        &args.reference_stars,
+        reference_image.width(),
+        reference_image.height(),
+    )?;
+    println!(
+        "[{}] {} reference stars",
+        reference_index,
+        reference_stars.len()
+    );
 
     // 選択した基準フレームに対する空側の位置合わせ変換を推定する。
     let mut transforms = vec![SimilarityTransform::identity(); images.len()];
@@ -316,4 +290,64 @@ fn collect_images(dir: &str, max_images: usize) -> Result<Vec<PathBuf>, Box<dyn 
     }
 
     Ok(files)
+}
+
+#[derive(Debug, Deserialize)]
+struct StarDetectionJson {
+    x: u32,
+    y: u32,
+    response: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ReferenceStarsFile {
+    Array(Vec<StarDetectionJson>),
+    Wrapped { stars: Vec<StarDetectionJson> },
+}
+
+fn find_reference_index(
+    paths: &[PathBuf],
+    reference_image_path: &str,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let target = fs::canonicalize(reference_image_path)?;
+
+    for (idx, p) in paths.iter().enumerate() {
+        if let Ok(canonical) = fs::canonicalize(p) {
+            if canonical == target {
+                return Ok(idx);
+            }
+        }
+    }
+
+    Err(format!(
+        "reference_image not found in selected input set: {}",
+        reference_image_path
+    )
+    .into())
+}
+
+fn load_reference_stars_json(
+    path: &str,
+    width: u32,
+    height: u32,
+) -> Result<Vec<StarDetection>, Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(path)?;
+    let parsed: ReferenceStarsFile = serde_json::from_str(&raw)?;
+
+    let stars = match parsed {
+        ReferenceStarsFile::Array(v) => v,
+        ReferenceStarsFile::Wrapped { stars } => stars,
+    };
+
+    let out = stars
+        .into_iter()
+        .map(|s| StarDetection {
+            x: s.x.min(width.saturating_sub(1)),
+            y: s.y.min(height.saturating_sub(1)),
+            response: s.response.unwrap_or(1.0),
+        })
+        .collect::<Vec<_>>();
+
+    Ok(out)
 }

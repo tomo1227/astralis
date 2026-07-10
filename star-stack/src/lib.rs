@@ -1,5 +1,5 @@
 use image::{DynamicImage, GrayImage, Rgb, RgbImage};
-use star_detection::{detect_stars_dog, GrayImageF32, StarDetection};
+use star_detection::StarDetection;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SimilarityTransform {
@@ -21,62 +21,10 @@ impl SimilarityTransform {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct StackConfig {
-    pub max_dimension: Option<u32>,
-    pub sigma_small: f32,
-    pub sigma_large: f32,
-    pub threshold: f32,
-    pub min_distance: u32,
-    pub max_match_distance: f32,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct FrameMetrics {
     pub score: f32,
     pub star_score: f32,
-}
-
-impl Default for StackConfig {
-    /// 標準的な星検出・マッチング設定で初期化する。
-    fn default() -> Self {
-        Self {
-            max_dimension: Some(1536),
-            sigma_small: 1.0,
-            sigma_large: 2.2,
-            threshold: 0.03,
-            min_distance: 4,
-            max_match_distance: 24.0,
-        }
-    }
-}
-
-/// スタック用に星を検出し、必要なら元解像度へ座標を再スケーリングする。
-pub fn detect_stars_for_stack(image: &DynamicImage, cfg: &StackConfig) -> Vec<StarDetection> {
-    // 検出コストを抑えるため、必要に応じて縮小画像で星検出する。
-    let img = resized_for_detection(image, cfg.max_dimension);
-    let luma = img.to_luma8();
-    let gray_f32 = GrayImageF32::from_luma8(&luma);
-
-    let mut stars = detect_stars_dog(
-        &gray_f32,
-        cfg.sigma_small,
-        cfg.sigma_large,
-        cfg.threshold,
-        cfg.min_distance,
-    );
-
-    if img.width() != image.width() || img.height() != image.height() {
-        // 縮小画像で得た座標を元解像度へ戻す。
-        let sx = image.width() as f32 / img.width() as f32;
-        let sy = image.height() as f32 / img.height() as f32;
-        for s in &mut stars {
-            s.x = ((s.x as f32 * sx).round() as u32).min(image.width().saturating_sub(1));
-            s.y = ((s.y as f32 * sy).round() as u32).min(image.height().saturating_sub(1));
-        }
-    }
-
-    stars
 }
 
 /// 参照画像の星を基準に、現在画像への相似変換を反復推定する。
@@ -1194,19 +1142,6 @@ fn sample_bilinear(img: &RgbImage, x: f32, y: f32) -> Option<[f32; 3]> {
     }
 
     Some(out)
-}
-
-/// 星検出向けに最大辺を制限した画像を返す。
-fn resized_for_detection(image: &DynamicImage, max_dimension: Option<u32>) -> DynamicImage {
-    match max_dimension {
-        Some(max_dim)
-            if max_dim > 0 && (image.width() > max_dim || image.height() > max_dim) =>
-        {
-            // 縦横比を維持しつつ最大辺を制限する。
-            image.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
-        }
-        _ => image.clone(),
-    }
 }
 
 #[cfg(test)]

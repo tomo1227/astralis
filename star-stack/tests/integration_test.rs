@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use image::ImageReader;
 use star_stack::{
-    detect_stars_for_stack, estimate_similarity_from_reference_stars, stack_images_sigma_clip,
-    SimilarityTransform, StackConfig,
+    estimate_similarity_from_reference_stars, stack_images_sigma_clip, SimilarityTransform,
 };
+use star_detection::{detect_stars_dog, GrayImageF32};
 
 fn test_paths(limit: usize) -> Vec<PathBuf> {
     let mut files = std::fs::read_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata"))
@@ -37,14 +37,10 @@ fn stacks_real_testdata_images() {
         .map(|p| ImageReader::open(p).expect("open image").decode().expect("decode image"))
         .collect::<Vec<_>>();
 
-    let cfg = StackConfig {
-        max_dimension: Some(1024),
-        threshold: 0.02,
-        ..StackConfig::default()
-    };
-
     let reference = &images[0];
-    let reference_stars = detect_stars_for_stack(reference, &cfg);
+    let reference_luma = reference.to_luma8();
+    let reference_f32 = GrayImageF32::from_luma8(&reference_luma);
+    let reference_stars = detect_stars_dog(&reference_f32, 1.0, 2.2, 0.02, 4);
     assert!(!reference_stars.is_empty(), "reference stars should not be empty");
 
     let mut transforms = Vec::with_capacity(images.len());

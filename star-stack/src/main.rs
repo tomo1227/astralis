@@ -2,7 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
-use detection_ground::detect_ground_mask_with_max_dimension;
 use image::{image_dimensions, ImageReader};
 use serde::Deserialize;
 use star_stack::{
@@ -34,9 +33,6 @@ struct Args {
 
     #[arg(help = "Output composited image path")]
     output: String,
-
-    #[arg(long, default_value_t = 1536)]
-    max_dimension: u32,
 
     #[arg(long, default_value_t = 10)]
     max_images: usize,
@@ -86,8 +82,8 @@ struct Args {
     #[arg(long, default_value_t = 5)]
     ground_feather: u32,
 
-    #[arg(long, help = "Optional path to save detected ground mask")]
-    save_ground_mask: Option<String>,
+    #[arg(long, help = "Path to an externally prepared ground mask")]
+    ground_mask: String,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -177,17 +173,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ground_metrics = estimate_frame_metrics(&paths, &ground_transforms, &reference_stars)
         .ok_or("Failed to compute ground frame metrics")?;
 
-    // 基準画像から空と地上を分離するマスクを作る。
-    let ground_mask = detect_ground_mask_with_max_dimension(&reference_image, args.max_dimension);
-    if let Some(path) = &args.save_ground_mask {
-        if let Some(parent) = Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        ground_mask.save(path)?;
-        println!("Saved ground mask to {}", path);
+    // 外部で用意した空/地上マスクを読み込む。
+    let ground_mask = ImageReader::open(&args.ground_mask)?.decode()?.into_luma8();
+    if ground_mask.width() != reference_image.width() || ground_mask.height() != reference_image.height() {
+        return Err(format!(
+            "Ground mask dimensions must match reference image: mask={}x{}, reference={}x{}",
+            ground_mask.width(),
+            ground_mask.height(),
+            reference_image.width(),
+            reference_image.height()
+        )
+        .into());
     }
+    println!("Loaded ground mask from {}", args.ground_mask);
 
     // 空は星合わせ後にスタックする。
     let sky_stack = match args.stack_mode {

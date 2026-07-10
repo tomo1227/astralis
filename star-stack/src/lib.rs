@@ -346,20 +346,18 @@ pub fn stack_images_sigma_clip(
     let mut mean = vec![[0.0_f32; 3]; n_pix];
     let mut std = vec![[0.0_f32; 3]; n_pix];
     let passes = iterations.max(1);
-
     // 反復ごとに全フレームを読み直して統計を更新し、全フレーム保持を避ける。
     for pass in 0..passes {
         let mut sum = vec![[0.0_f32; 3]; n_pix];
         let mut sum2 = vec![[0.0_f32; 3]; n_pix];
         let mut cnt = vec![[0_u16; 3]; n_pix];
-
+        println!("aaa");
         for (path, t) in paths.iter().zip(transforms.iter()) {
             let rgb = open_rgb_image(path)?;
             let det = t.a * t.a + t.b * t.b;
             if det <= 1e-8 {
                 continue;
             }
-
             for y in 0..height {
                 for x in 0..width {
                     let vx = x as f32 - t.tx;
@@ -390,7 +388,7 @@ pub fn stack_images_sigma_clip(
                 }
             }
         }
-
+        println!("bbb");
         for i in 0..n_pix {
             for c in 0..3 {
                 if cnt[i][c] == 0 {
@@ -422,6 +420,7 @@ pub fn stack_images_sigma_clip(
             );
         }
     }
+    println!("foo4");
 
     Some(out)
 }

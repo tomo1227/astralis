@@ -52,12 +52,12 @@ struct Proto {
 	texture: f32,
 }
 
-pub fn detect_sky_mask(image: &DynamicImage, stars: &[StarPoint]) -> GrayImage {
+pub fn detect_sky_mask(image: &GrayImage, stars: &[StarPoint]) -> GrayImage {
 	detect_sky_mask_with_stars_and_options(image, stars, &SkyMaskOptions::default())
 }
 
 pub fn detect_sky_mask_with_max_dimension(
-	image: &DynamicImage,
+	image: &GrayImage,
 	stars: &[StarPoint],
 	max_dimension: u32,
 ) -> GrayImage {
@@ -68,11 +68,11 @@ pub fn detect_sky_mask_with_max_dimension(
 	detect_sky_mask_with_stars_and_options(image, stars, &opts)
 }
 
-pub fn detect_sky_mask_auto(image: &DynamicImage) -> GrayImage {
+pub fn detect_sky_mask_auto(image: &GrayImage) -> GrayImage {
 	detect_sky_mask_auto_with_options(image, &SkyMaskOptions::default())
 }
 
-pub fn detect_sky_mask_auto_with_max_dimension(image: &DynamicImage, max_dimension: u32) -> GrayImage {
+pub fn detect_sky_mask_auto_with_max_dimension(image: &GrayImage, max_dimension: u32) -> GrayImage {
 	let opts = SkyMaskOptions {
 		analysis_max_dimension: max_dimension,
 		..SkyMaskOptions::default()
@@ -81,12 +81,12 @@ pub fn detect_sky_mask_auto_with_max_dimension(image: &DynamicImage, max_dimensi
 }
 
 // Legacy compatibility: returns a ground mask (255 = ground, 0 = sky).
-pub fn detect_ground_mask(image: &DynamicImage) -> GrayImage {
+pub fn detect_ground_mask(image: &GrayImage) -> GrayImage {
 	let sky = detect_sky_mask_auto(image);
 	invert_mask(&sky)
 }
 
-pub fn detect_ground_mask_with_max_dimension(image: &DynamicImage, max_dimension: u32) -> GrayImage {
+pub fn detect_ground_mask_with_max_dimension(image: &GrayImage, max_dimension: u32) -> GrayImage {
 	let sky = detect_sky_mask_auto_with_max_dimension(image, max_dimension);
 	invert_mask(&sky)
 }
@@ -99,41 +99,54 @@ fn invert_mask(sky: &GrayImage) -> GrayImage {
 	ground
 }
 
-fn detect_sky_mask_auto_with_options(image: &DynamicImage, opts: &SkyMaskOptions) -> GrayImage {
-	let analysis = resize_for_analysis(image, opts.analysis_max_dimension);
-	let luma = analysis.to_luma8();
-	let gray_f32 = GrayImageF32::from_luma8(&luma);
-	let stars = detect_stars_dog(
-		&gray_f32,
-		opts.sigma_small,
-		opts.sigma_large,
-		opts.star_threshold,
-		opts.min_distance,
-	)
-	.into_iter()
-	.map(|s: StarDetection| StarPoint {
-		x: s.x,
-		y: s.y,
-		intensity: s.response.max(0.0),
-	})
-	.collect::<Vec<StarPoint>>();
+fn detect_sky_mask_auto_with_options(
+    image: &GrayImage,
+    opts: &SkyMaskOptions,
+) -> GrayImage {
+    let analysis = resize_gray_for_analysis(image, opts.analysis_max_dimension);
 
-	let mask_small = detect_sky_mask_with_stars_and_options(&analysis, &stars, opts);
-	if mask_small.width() == image.width() && mask_small.height() == image.height() {
-		mask_small
-	} else {
-		DynamicImage::ImageLuma8(mask_small)
-			.resize_exact(image.width(), image.height(), FilterType::Nearest)
-			.to_luma8()
-	}
+    let gray_f32 = GrayImageF32::from_luma8(&analysis);
+
+    let stars = detect_stars_dog(
+        &gray_f32,
+        opts.sigma_small,
+        opts.sigma_large,
+        opts.star_threshold,
+        opts.min_distance,
+    )
+    .into_iter()
+    .map(|s: StarDetection| StarPoint {
+        x: s.x,
+        y: s.y,
+        intensity: s.response.max(0.0),
+    })
+    .collect::<Vec<_>>();
+
+    let mask_small = detect_sky_mask_with_stars_and_options(
+        &analysis,
+        &stars,
+        opts,
+    );
+
+    if mask_small.width() == image.width()
+        && mask_small.height() == image.height()
+    {
+        mask_small
+    } else {
+        image::imageops::resize(
+            &mask_small,
+            image.width(),
+            image.height(),
+            FilterType::Nearest,
+        )
+    }
 }
-
 fn detect_sky_mask_with_stars_and_options(
-	image: &DynamicImage,
+	image: &GrayImage,
 	stars: &[StarPoint],
 	opts: &SkyMaskOptions,
 ) -> GrayImage {
-	let analysis = resize_for_analysis(image, opts.analysis_max_dimension);
+	let analysis = resize_gray_for_analysis(image, opts.analysis_max_dimension);
 	let aw = analysis.width();
 	let ah = analysis.height();
 	if aw == 0 || ah == 0 {
@@ -168,17 +181,26 @@ fn detect_sky_mask_with_stars_and_options(
 	}
 }
 
-fn resize_for_analysis(image: &DynamicImage, max_dim: u32) -> DynamicImage {
-	if max_dim == 0 {
-		return image.clone();
-	}
-	if image.width() <= max_dim && image.height() <= max_dim {
-		image.clone()
-	} else {
-		image.resize(max_dim, max_dim, FilterType::Triangle)
-	}
-}
+fn resize_gray_for_analysis(image: &GrayImage, max_dim: u32) -> GrayImage {
+    if max_dim == 0
+        || (image.width() <= max_dim && image.height() <= max_dim)
+    {
+        return image.clone();
+    }
 
+    let scale = max_dim as f32
+        / image.width().max(image.height()) as f32;
+
+    let width = (image.width() as f32 * scale) as u32;
+    let height = (image.height() as f32 * scale) as u32;
+
+    image::imageops::resize(
+        image,
+        width,
+        height,
+        FilterType::Triangle,
+    )
+}
 fn choose_grid_cell_size(w: u32, h: u32) -> u32 {
 	let longest = w.max(h);
 	let target_cells = 56_u32;
@@ -189,8 +211,8 @@ fn grid_index(gw: usize, x: usize, y: usize) -> usize {
 	y * gw + x
 }
 
-fn compute_cell_features(image: &DynamicImage, stars: &[StarPoint], cell: u32) -> CellFeatures {
-	let luma = image.to_luma8();
+fn compute_cell_features(image: &GrayImage, stars: &[StarPoint], cell: u32) -> CellFeatures {
+	let luma = image;
 	let w = image.width() as usize;
 	let h = image.height() as usize;
 	let gw = w.div_ceil(cell as usize);
@@ -793,17 +815,17 @@ mod tests {
 
 	#[test]
 	fn detects_sky_region_from_stars_and_edges() {
-		let mut img = ImageBuffer::from_pixel(96, 96, Rgb([20, 20, 20]));
+		let mut img = ImageBuffer::from_pixel(96, 96, Luma([20]));
 
 		for y in 0..48 {
 			for x in 0..96 {
-				img.put_pixel(x, y, Rgb([35, 35, 35]));
+				img.put_pixel(x, y, Luma([35]));
 			}
 		}
 
 		for y in 48..96 {
 			for x in (0..96).step_by(4) {
-				img.put_pixel(x, y, Rgb([220, 220, 220]));
+				img.put_pixel(x, y, Luma([220]));
 			}
 		}
 
@@ -834,7 +856,7 @@ mod tests {
 			analysis_max_dimension: 96,
 			..SkyMaskOptions::default()
 		};
-		let sky = detect_sky_mask_with_stars_and_options(&DynamicImage::ImageRgb8(img), &stars, &opts);
+		let sky = detect_sky_mask_with_stars_and_options(&img, &stars, &opts);
 
 		let mut top_on = 0usize;
 		let mut bottom_on = 0usize;

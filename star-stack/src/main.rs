@@ -128,12 +128,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let reference_image = ImageReader::open(&paths[reference_index])?
     .decode()?
-    .to_luma8();
+    .into_luma8();
     let mut prior = SimilarityTransform::identity();
     for i in (reference_index + 1)..paths.len() {
         let img = ImageReader::open(&paths[i])?
         .decode()?
-        .to_luma8();
+        .into_luma8();
         let t = estimate_similarity_from_reference_stars(
             &reference_image,
             &img,
@@ -189,40 +189,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Saved ground mask to {}", path);
     }
 
-    // // 空は星合わせ後にスタックする。
-    // let sky_stack = match args.stack_mode {
-    //     StackMode::Average => stack_images_average(&paths, &transforms),
-    //     StackMode::SigmaClip => {
-    //         stack_images_sigma_clip(&paths, &transforms, args.sigma_clip_k, args.sigma_clip_iters)
-    //     }
-    //     StackMode::Mean => stack_images_trimmed_mean(&paths, &transforms, &metrics, args.trim_ratio),
-    //     StackMode::Median => {
-    //         stack_images_median_approx(&paths, &transforms, &metrics, args.middle_ratio)
-    //     }
-    //     StackMode::Max => stack_images_max(&paths, &transforms),
-    //     StackMode::Percentile => {
-    //         stack_images_percentile_mix(
-    //             &paths,
-    //             &transforms,
-    //             &metrics,
-    //             args.percentile_p,
-    //             args.trim_ratio,
-    //         )
-    //     }
-    //     StackMode::SigmaClipMean => {
-    //         stack_images_sigma_clip_mean(&paths, &transforms, &metrics, args.sigma_score_k)
-    //     }
-    //     StackMode::WeightedMean => stack_images_weighted_mean(
-    //         &paths,
-    //         &transforms,
-    //         &metrics,
-    //         args.weight_beta,
-    //         args.weight_gamma,
-    //     ),
-    // }
-    // .ok_or("Sky stacking failed due to inconsistent inputs/mode parameters")?;
+    // 空は星合わせ後にスタックする。
+    let sky_stack = match args.stack_mode {
+        StackMode::Average => stack_images_average(&paths, &transforms),
+        StackMode::SigmaClip => {
+            stack_images_sigma_clip(&paths, &transforms, args.sigma_clip_k, args.sigma_clip_iters)
+        }
+        StackMode::Mean => stack_images_trimmed_mean(&paths, &transforms, &metrics, args.trim_ratio),
+        StackMode::Median => {
+            stack_images_median_approx(&paths, &transforms, &metrics, args.middle_ratio)
+        }
+        StackMode::Max => stack_images_max(&paths, &transforms),
+        StackMode::Percentile => {
+            stack_images_percentile_mix(
+                &paths,
+                &transforms,
+                &metrics,
+                args.percentile_p,
+                args.trim_ratio,
+            )
+        }
+        StackMode::SigmaClipMean => {
+            stack_images_sigma_clip_mean(&paths, &transforms, &metrics, args.sigma_score_k)
+        }
+        StackMode::WeightedMean => stack_images_weighted_mean(
+            &paths,
+            &transforms,
+            &metrics,
+            args.weight_beta,
+            args.weight_gamma,
+        ),
+    }
+    .ok_or("Sky stacking failed due to inconsistent inputs/mode parameters")?;
 
-    // // 地上は星合わせなしでスタックする。
+    // 地上は星合わせなしでスタックする。
     // let ground_stack = match args.ground_stack_mode {
     //     StackMode::Average => stack_images_average(&paths, &ground_transforms),
     //     StackMode::SigmaClip => {

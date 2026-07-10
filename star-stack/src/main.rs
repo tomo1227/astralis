@@ -12,7 +12,7 @@ use star_stack::{
 };
 use star_detection::StarDetection;
 
-#[derive(Clone, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum StackMode {
     Average,
     SigmaClip,
@@ -22,6 +22,17 @@ enum StackMode {
     Percentile,
     SigmaClipMean,
     WeightedMean,
+}
+
+fn stack_mode_uses_metrics(mode: StackMode) -> bool {
+    matches!(
+        mode,
+        StackMode::Mean
+            | StackMode::Median
+            | StackMode::Percentile
+            | StackMode::SigmaClipMean
+            | StackMode::WeightedMean
+    )
 }
 
 #[derive(Parser, Debug)]
@@ -165,13 +176,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prior = t;
     }
 
-    let metrics = estimate_frame_metrics(&paths, &transforms, &reference_stars)
-        .ok_or("Failed to compute frame metrics")?;
+    let metrics = if stack_mode_uses_metrics(args.stack_mode) {
+        Some(
+            estimate_frame_metrics(&paths, &transforms, &reference_stars)
+                .ok_or("Failed to compute frame metrics")?,
+        )
+    } else {
+        None
+    };
 
     // 地上スタックは恒等変換を使い、地上物の安定性を保つ。
     let ground_transforms = vec![SimilarityTransform::identity(); paths.len()];
-    let ground_metrics = estimate_frame_metrics(&paths, &ground_transforms, &reference_stars)
-        .ok_or("Failed to compute ground frame metrics")?;
+    let ground_metrics = if stack_mode_uses_metrics(args.ground_stack_mode) {
+        Some(
+            estimate_frame_metrics(&paths, &ground_transforms, &reference_stars)
+                .ok_or("Failed to compute ground frame metrics")?,
+        )
+    } else {
+        None
+    };
 
     // 外部で用意した空/地上マスクを読み込む。
     let ground_mask = ImageReader::open(&args.ground_mask)?.decode()?.into_luma8();
@@ -193,27 +216,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         StackMode::SigmaClip => {
             stack_images_sigma_clip(&paths, &transforms, args.sigma_clip_k, args.sigma_clip_iters)
         }
-        StackMode::Mean => stack_images_trimmed_mean(&paths, &transforms, &metrics, args.trim_ratio),
+        StackMode::Mean => stack_images_trimmed_mean(
+            &paths,
+            &transforms,
+            metrics
+                .as_ref()
+                .expect("internal error: sky metrics missing for selected stack_mode"),
+            args.trim_ratio,
+        ),
         StackMode::Median => {
-            stack_images_median_approx(&paths, &transforms, &metrics, args.middle_ratio)
+            stack_images_median_approx(
+                &paths,
+                &transforms,
+                metrics
+                    .as_ref()
+                    .expect("internal error: sky metrics missing for selected stack_mode"),
+                args.middle_ratio,
+            )
         }
         StackMode::Max => stack_images_max(&paths, &transforms),
         StackMode::Percentile => {
             stack_images_percentile_mix(
                 &paths,
                 &transforms,
-                &metrics,
+                metrics
+                    .as_ref()
+                    .expect("internal error: sky metrics missing for selected stack_mode"),
                 args.percentile_p,
                 args.trim_ratio,
             )
         }
         StackMode::SigmaClipMean => {
-            stack_images_sigma_clip_mean(&paths, &transforms, &metrics, args.sigma_score_k)
+            stack_images_sigma_clip_mean(
+                &paths,
+                &transforms,
+                metrics
+                    .as_ref()
+                    .expect("internal error: sky metrics missing for selected stack_mode"),
+                args.sigma_score_k,
+            )
         }
         StackMode::WeightedMean => stack_images_weighted_mean(
             &paths,
             &transforms,
-            &metrics,
+            metrics
+                .as_ref()
+                .expect("internal error: sky metrics missing for selected stack_mode"),
             args.weight_beta,
             args.weight_gamma,
         ),
@@ -226,27 +274,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         StackMode::SigmaClip => {
             stack_images_sigma_clip(&paths, &ground_transforms, args.sigma_clip_k, args.sigma_clip_iters)
         }
-        StackMode::Mean => stack_images_trimmed_mean(&paths, &ground_transforms, &ground_metrics, args.trim_ratio),
+        StackMode::Mean => stack_images_trimmed_mean(
+            &paths,
+            &ground_transforms,
+            ground_metrics
+                .as_ref()
+                .expect("internal error: ground metrics missing for selected ground_stack_mode"),
+            args.trim_ratio,
+        ),
         StackMode::Median => {
-            stack_images_median_approx(&paths, &ground_transforms, &ground_metrics, args.middle_ratio)
+            stack_images_median_approx(
+                &paths,
+                &ground_transforms,
+                ground_metrics
+                    .as_ref()
+                    .expect("internal error: ground metrics missing for selected ground_stack_mode"),
+                args.middle_ratio,
+            )
         }
         StackMode::Max => stack_images_max(&paths, &ground_transforms),
         StackMode::Percentile => {
             stack_images_percentile_mix(
                 &paths,
                 &ground_transforms,
-                &ground_metrics,
+                ground_metrics
+                    .as_ref()
+                    .expect("internal error: ground metrics missing for selected ground_stack_mode"),
                 args.percentile_p,
                 args.trim_ratio,
             )
         }
         StackMode::SigmaClipMean => {
-            stack_images_sigma_clip_mean(&paths, &ground_transforms, &ground_metrics, args.sigma_score_k)
+            stack_images_sigma_clip_mean(
+                &paths,
+                &ground_transforms,
+                ground_metrics
+                    .as_ref()
+                    .expect("internal error: ground metrics missing for selected ground_stack_mode"),
+                args.sigma_score_k,
+            )
         }
         StackMode::WeightedMean => stack_images_weighted_mean(
             &paths,
             &ground_transforms,
-            &ground_metrics,
+            ground_metrics
+                .as_ref()
+                .expect("internal error: ground metrics missing for selected ground_stack_mode"),
             args.weight_beta,
             args.weight_gamma,
         ),

@@ -26,17 +26,25 @@ log:
 sd_test:
 	cargo run -p star-detection -- testdata/stack/img1.jpg tmp/aaa.jpg --max-dimension 1536 --output-json tmp/stars.json
 
+.PHONY: sd_test_fast
+sd_test_fast:
+	cargo run --release -p star-detection -- testdata/stack/img1.jpg tmp/aaa.jpg --max-dimension 1536 --output-json tmp/stars.json
+
 .PHONY: ss_test
 ss_test:
-	cargo run -p star-stack -- testdata/stack tmp/stacked-testdata.jpg --reference-image testdata/stack/img1.jpg --reference-stars tmp/stars.json --max-dimension 1536 --save-ground-mask tmp/gorund.png --max-images 5 --stack-mode sigma-clip
+	cargo run -p star-stack -- testdata/stack tmp/stacked-testdata.jpg --reference-image testdata/stack/img1.jpg --reference-stars tmp/stars.json 1536 --save-ground-mask tmp/gorund.png --max-images 5 --stack-mode sigma-clip
 
 .PHONY: ss_test_fast
 ss_test_fast:
-	cargo run --release -p star-stack -- testdata/stack tmp/stacked-testdata.jpg --reference-image testdata/stack/img1.jpg --reference-stars tmp/stars.json --max-dimension 1536 --save-ground-mask tmp/gorund.png --max-images 10 --stack-mode sigma-clip
+	cargo run --release -p star-stack -- testdata/stack tmp/stacked-testdata.jpg --reference-image testdata/stack/img1.jpg --reference-stars tmp/stars.json --ground-mask tmp/ground-mask.png --max-images 10 --stack-mode sigma-clip
 
 .PHONY: dg_test
 dg_test:
-	cargo run -p detection-ground -- testdata/aaa.jpg tmp/ground-mask-aaa.png --analysis-max-dimension 2000
+	cargo run -p detection-ground -- testdata/stack/img1.jpg tmp/ground-mask.png --analysis-max-dimension 2000
+
+.PHONY: dg_test_fast
+dg_test_fast:
+	cargo run --release -p detection-ground -- testdata/stack/img1.jpg tmp/ground-mask.png --analysis-max-dimension 1500
 
 .PHONY: ground_mask_test
 ground_mask_test:

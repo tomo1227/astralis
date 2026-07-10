@@ -24,7 +24,7 @@ struct Args {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let args = Args::parse();
 
-	let img = ImageReader::open(&args.input)?.decode()?;
+	let img = ImageReader::open(&args.input)?.decode()?.to_luma8();
 	let mask = if let Some(stars_path) = &args.stars {
 		let stars = parse_stars_csv(stars_path)?;
 		detection_ground::detect_sky_mask_with_max_dimension(&img, &stars, args.analysis_max_dimension)

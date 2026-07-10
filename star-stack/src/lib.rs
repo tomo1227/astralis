@@ -10,6 +10,7 @@ pub struct SimilarityTransform {
 }
 
 impl SimilarityTransform {
+    /// 恒等変換を返す。
     pub fn identity() -> Self {
         Self {
             a: 1.0,
@@ -37,6 +38,7 @@ pub struct FrameMetrics {
 }
 
 impl Default for StackConfig {
+    /// 標準的な星検出・マッチング設定で初期化する。
     fn default() -> Self {
         Self {
             max_dimension: Some(1536),
@@ -49,7 +51,9 @@ impl Default for StackConfig {
     }
 }
 
+/// スタック用に星を検出し、必要なら元解像度へ座標を再スケーリングする。
 pub fn detect_stars_for_stack(image: &DynamicImage, cfg: &StackConfig) -> Vec<StarDetection> {
+    // 検出コストを抑えるため、必要に応じて縮小画像で星検出する。
     let img = resized_for_detection(image, cfg.max_dimension);
     let luma = img.to_luma8();
     let gray_f32 = GrayImageF32::from_luma8(&luma);
@@ -63,6 +67,7 @@ pub fn detect_stars_for_stack(image: &DynamicImage, cfg: &StackConfig) -> Vec<St
     );
 
     if img.width() != image.width() || img.height() != image.height() {
+        // 縮小画像で得た座標を元解像度へ戻す。
         let sx = image.width() as f32 / img.width() as f32;
         let sy = image.height() as f32 / img.height() as f32;
         for s in &mut stars {
@@ -74,6 +79,7 @@ pub fn detect_stars_for_stack(image: &DynamicImage, cfg: &StackConfig) -> Vec<St
     stars
 }
 
+/// 参照画像の星を基準に、現在画像への相似変換を反復推定する。
 pub fn estimate_similarity_from_reference_stars(
     reference_image: &DynamicImage,
     current_image: &DynamicImage,
@@ -90,6 +96,7 @@ pub fn estimate_similarity_from_reference_stars(
     let cur_luma = current_image.to_luma8();
 
     let mut model = initial;
+    // 参照星と輝度ピークの対応付けと再推定を数回反復して収束を狙う。
     for _ in 0..3 {
         let pairs = match_reference_stars_to_image(
             &ref_luma,
@@ -112,6 +119,7 @@ pub fn estimate_similarity_from_reference_stars(
     model
 }
 
+/// 星の対応から平行移動のみを推定する。
 pub fn estimate_translation_by_star_matching(
     reference: &[StarDetection],
     current: &[StarDetection],
@@ -125,6 +133,7 @@ pub fn estimate_translation_by_star_matching(
     }
 }
 
+/// 星の対応から回転・拡大縮小・平行移動を含む相似変換を推定する。
 pub fn estimate_similarity_by_star_matching(
     reference: &[StarDetection],
     current: &[StarDetection],
@@ -134,6 +143,7 @@ pub fn estimate_similarity_by_star_matching(
         return estimate_translation_by_star_matching(reference, current, max_match_distance);
     }
 
+    // まず平行移動を粗く推定して対応点探索の初期値に使う。
     let (coarse_tx, coarse_ty) = estimate_translation_median(reference, current, max_match_distance * 1.5);
     let mut pairs = build_pairs(reference, current, coarse_tx, coarse_ty, max_match_distance * 1.5);
 
@@ -151,6 +161,7 @@ pub fn estimate_similarity_by_star_matching(
         ..SimilarityTransform::identity()
     });
 
+    // 外れ対応を間引きながらモデルを再推定する。
     for _ in 0..2 {
         let thr2 = max_match_distance * max_match_distance;
         pairs.retain(|(sx, sy, tx, ty)| {
@@ -173,6 +184,7 @@ pub fn estimate_similarity_by_star_matching(
     model
 }
 
+/// 最近傍対応のオフセット中央値で平行移動を頑健に推定する。
 fn estimate_translation_median(
     reference: &[StarDetection],
     current: &[StarDetection],
@@ -210,6 +222,7 @@ fn estimate_translation_median(
         return (0.0, 0.0);
     }
 
+    // 最近傍対応のオフセット集合から中央値を取り、外れ値耐性を高める。
     offsets.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let tx = offsets[offsets.len() / 2].0;
 
@@ -219,6 +232,7 @@ fn estimate_translation_median(
     (tx, ty)
 }
 
+/// 粗い平行移動を使って星対応ペアを構築する。
 fn build_pairs(
     reference: &[StarDetection],
     current: &[StarDetection],
@@ -257,11 +271,13 @@ fn build_pairs(
     pairs
 }
 
+/// 対応点群から最小二乗で相似変換パラメータを解く。
 fn solve_similarity(pairs: &[(f32, f32, f32, f32)]) -> Option<SimilarityTransform> {
     if pairs.len() < 3 {
         return None;
     }
 
+    // 重心基準で相似変換（回転・拡大縮小・平行移動）を最小二乗で解く。
     let n = pairs.len() as f32;
     let (mut mx, mut my, mut mu, mut mv) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
     for (x, y, u, v) in pairs {
@@ -302,6 +318,7 @@ fn solve_similarity(pairs: &[(f32, f32, f32, f32)]) -> Option<SimilarityTransfor
     Some(SimilarityTransform { a, b, tx, ty })
 }
 
+/// 逆変換サンプリングを用いた単純平均スタックを行う。
 pub fn stack_images_average(images: &[DynamicImage], transforms: &[SimilarityTransform]) -> Option<RgbImage> {
     if images.is_empty() || images.len() != transforms.len() {
         return None;
@@ -317,6 +334,7 @@ pub fn stack_images_average(images: &[DynamicImage], transforms: &[SimilarityTra
     let mut sum = vec![[0.0_f32; 3]; (width * height) as usize];
     let mut cnt = vec![0_u16; (width * height) as usize];
 
+    // 各出力画素に対して逆変換サンプリングし、平均値を合成する。
     for (img, t) in images.iter().zip(transforms.iter()) {
         let rgb = img.to_rgb8();
         let det = t.a * t.a + t.b * t.b;
@@ -365,6 +383,7 @@ pub fn stack_images_average(images: &[DynamicImage], transforms: &[SimilarityTra
     Some(out)
 }
 
+/// 画素ごとにシグマクリップして外れ値を抑えた平均スタックを行う。
 pub fn stack_images_sigma_clip(
     images: &[DynamicImage],
     transforms: &[SimilarityTransform],
@@ -389,6 +408,7 @@ pub fn stack_images_sigma_clip(
     let mut gs = Vec::<f32>::with_capacity(images.len());
     let mut bs = Vec::<f32>::with_capacity(images.len());
 
+    // 画素ごとにシグマクリップをかけ、飛行機軌跡や瞬間ノイズを抑える。
     for y in 0..height {
         for x in 0..width {
             rs.clear();
@@ -440,6 +460,7 @@ pub fn stack_images_sigma_clip(
     Some(out)
 }
 
+/// 各フレームの全体輝度と星位置輝度から品質メトリクスを算出する。
 pub fn estimate_frame_metrics(
     images: &[DynamicImage],
     transforms: &[SimilarityTransform],
@@ -449,6 +470,7 @@ pub fn estimate_frame_metrics(
         return None;
     }
 
+    // 全体輝度スコアと参照星位置の輝度スコアを併用してフレーム品質を表す。
     let mut out = Vec::with_capacity(images.len());
     for (img, t) in images.iter().zip(transforms.iter()) {
         let luma = img.to_luma8();
@@ -491,6 +513,7 @@ pub fn estimate_frame_metrics(
     Some(out)
 }
 
+/// スコア両端を除外したフレーム群で平均スタックする。
 pub fn stack_images_trimmed_mean(
     images: &[DynamicImage],
     transforms: &[SimilarityTransform],
@@ -501,6 +524,7 @@ pub fn stack_images_trimmed_mean(
     stack_images_average_on_indices(images, transforms, &selected)
 }
 
+/// スコア中央値付近の帯域を使って中央値近似スタックを行う。
 pub fn stack_images_median_approx(
     images: &[DynamicImage],
     transforms: &[SimilarityTransform],
@@ -511,6 +535,7 @@ pub fn stack_images_median_approx(
         return None;
     }
 
+    // スコア中央値近傍のフレーム帯を選んで平均し、中央値的な頑健性を近似する。
     let mut pairs = metrics
         .iter()
         .enumerate()
@@ -529,6 +554,7 @@ pub fn stack_images_median_approx(
     stack_images_average_on_indices(images, transforms, &selected)
 }
 
+/// 画素ごとの最大値を採用する最大値スタックを行う。
 pub fn stack_images_max(
     images: &[DynamicImage],
     transforms: &[SimilarityTransform],
@@ -586,6 +612,7 @@ pub fn stack_images_max(
     Some(out)
 }
 
+/// トリム平均と最大値を混合してパーセンタイル風の見た目を作る。
 pub fn stack_images_percentile_mix(
     images: &[DynamicImage],
     transforms: &[SimilarityTransform],
@@ -593,6 +620,7 @@ pub fn stack_images_percentile_mix(
     p: f32,
     trim_ratio: f32,
 ) -> Option<RgbImage> {
+    // 中央寄り平均画像と最大値画像を混合し、ハイライト保持を調整する。
     let mean_img = stack_images_trimmed_mean(images, transforms, metrics, trim_ratio)?;
     let max_img = stack_images_max(images, transforms)?;
     let alpha = ((p - 0.5) / 0.48).clamp(0.0, 0.35);
@@ -615,6 +643,7 @@ pub fn stack_images_percentile_mix(
     Some(out)
 }
 
+/// スコアのシグマクリップでフレーム選別して平均スタックする。
 pub fn stack_images_sigma_clip_mean(
     images: &[DynamicImage],
     transforms: &[SimilarityTransform],
@@ -655,6 +684,7 @@ pub fn stack_images_sigma_clip_mean(
     stack_images_average_on_indices(images, transforms, &selected)
 }
 
+/// フレーム品質に応じた重み付き平均スタックを行う。
 pub fn stack_images_weighted_mean(
     images: &[DynamicImage],
     transforms: &[SimilarityTransform],
@@ -676,6 +706,7 @@ pub fn stack_images_weighted_mean(
         .fold(0.0_f32, |acc, v| acc.max(v))
         .max(1e-6);
 
+    // 明るさ偏差と星スコアから重みを作り、寄与度を画素合成へ反映する。
     let weights = metrics
         .iter()
         .map(|m| {
@@ -688,6 +719,7 @@ pub fn stack_images_weighted_mean(
     stack_images_weighted(images, transforms, &weights)
 }
 
+/// 空スタックと地上スタックを地上マスクでブレンド合成する。
 pub fn composite_sky_and_ground(
     sky_stack: &RgbImage,
     ground_stack: &RgbImage,
@@ -702,6 +734,7 @@ pub fn composite_sky_and_ground(
         return None;
     }
 
+    // 地上マスクの値をアルファとして、空スタックと地上スタックを合成する。
     let soft = if feather_radius == 0 {
         ground_mask.clone()
     } else {
@@ -730,11 +763,13 @@ pub fn composite_sky_and_ground(
     Some(out)
 }
 
+/// マスクを近傍平均して境界をなだらかにする。
 fn feather_mask(mask: &GrayImage, radius: u32) -> GrayImage {
     let w = mask.width();
     let h = mask.height();
     let r = radius as i32;
 
+    // 半径内の単純平均でマスク境界をぼかす。
     let mut out = GrayImage::new(w, h);
     for y in 0..h {
         for x in 0..w {
@@ -758,10 +793,12 @@ fn feather_mask(mask: &GrayImage, radius: u32) -> GrayImage {
     out
 }
 
+/// トリム率に基づき採用するフレームインデックスを返す。
 fn select_trimmed_indices(metrics: &[FrameMetrics], trim_ratio: f32) -> Option<Vec<usize>> {
     if metrics.is_empty() {
         return None;
     }
+    // score の両端を trim_ratio 分だけ捨てて中央帯のインデックスを返す。
     let mut pairs = metrics
         .iter()
         .enumerate()
@@ -777,6 +814,7 @@ fn select_trimmed_indices(metrics: &[FrameMetrics], trim_ratio: f32) -> Option<V
     Some(pairs[start..end].iter().map(|(_, i)| *i).collect())
 }
 
+/// 指定インデックスのフレームだけを使って平均スタックする。
 fn stack_images_average_on_indices(
     images: &[DynamicImage],
     transforms: &[SimilarityTransform],
@@ -850,6 +888,7 @@ fn stack_images_average_on_indices(
     Some(out)
 }
 
+/// 画素ごとに重み付き平均でスタックする内部実装。
 fn stack_images_weighted(
     images: &[DynamicImage],
     transforms: &[SimilarityTransform],
@@ -923,6 +962,7 @@ fn stack_images_weighted(
     Some(out)
 }
 
+/// グレースケール画像を双線形補間でサンプリングする。
 fn sample_luma_bilinear(img: &image::GrayImage, x: f32, y: f32) -> Option<f32> {
     let w = img.width();
     let h = img.height();
@@ -949,11 +989,13 @@ fn sample_luma_bilinear(img: &image::GrayImage, x: f32, y: f32) -> Option<f32> {
     Some(v0 * (1.0 - fy) + v1 * fy)
 }
 
+/// 配列を破壊的にシグマクリップし、残りの平均を返す。
 fn sigma_clip_mean_inplace(values: &mut Vec<f32>, sigma_k: f32, iterations: u32) -> Option<f32> {
     if values.is_empty() {
         return None;
     }
 
+    // 反復的に平均から kσ を超える値を除外し、残りの平均を返す。
     for _ in 0..iterations {
         if values.len() < 2 {
             break;
@@ -991,6 +1033,7 @@ fn sigma_clip_mean_inplace(values: &mut Vec<f32>, sigma_k: f32, iterations: u32)
     }
 }
 
+/// 参照星と現在画像の局所ピークを対応付けてペアを返す。
 fn match_reference_stars_to_image(
     reference_luma: &image::GrayImage,
     current_luma: &image::GrayImage,
@@ -1005,6 +1048,7 @@ fn match_reference_stars_to_image(
     let r = search_radius as i32;
     let min_contrast = (min_peak * 0.18).max(0.02);
 
+    // 参照星の予測位置周辺を探索し、局所コントラスト最大のピークを対応点にする。
     for star in reference_stars.iter().take(2500) {
         let tx = star.x as f32;
         let ty = star.y as f32;
@@ -1068,7 +1112,9 @@ fn match_reference_stars_to_image(
     pairs
 }
 
+/// 3x3 近傍の重心でピーク位置をサブピクセル補正する。
 fn refine_peak_subpixel(luma: &image::GrayImage, x: i32, y: i32) -> (f32, f32) {
+    // 3x3 近傍の重心でピーク位置をサブピクセル補正する。
     let mut min_v = 1.0_f32;
     for ny in (y - 1)..=(y + 1) {
         for nx in (x - 1)..=(x + 1) {
@@ -1097,7 +1143,9 @@ fn refine_peak_subpixel(luma: &image::GrayImage, x: i32, y: i32) -> (f32, f32) {
     }
 }
 
+/// 相似変換の逆写像で出力座標を入力座標へ変換する。
 fn inverse_transform_point(t: SimilarityTransform, tx: f32, ty: f32) -> (f32, f32) {
+    // 相似変換の逆写像で、出力座標から入力座標へ戻す。
     let det = t.a * t.a + t.b * t.b;
     if det <= 1e-8 {
         return (tx, ty);
@@ -1110,6 +1158,7 @@ fn inverse_transform_point(t: SimilarityTransform, tx: f32, ty: f32) -> (f32, f3
     (sx, sy)
 }
 
+/// RGB 画像を双線形補間でサンプリングする。
 fn sample_bilinear(img: &RgbImage, x: f32, y: f32) -> Option<[f32; 3]> {
     let w = img.width();
     let h = img.height();
@@ -1118,6 +1167,7 @@ fn sample_bilinear(img: &RgbImage, x: f32, y: f32) -> Option<[f32; 3]> {
         return None;
     }
 
+    // RGB の双線形補間サンプリング。
     let x0 = x.floor() as u32;
     let y0 = y.floor() as u32;
     let x1 = x0 + 1;
@@ -1146,11 +1196,13 @@ fn sample_bilinear(img: &RgbImage, x: f32, y: f32) -> Option<[f32; 3]> {
     Some(out)
 }
 
+/// 星検出向けに最大辺を制限した画像を返す。
 fn resized_for_detection(image: &DynamicImage, max_dimension: Option<u32>) -> DynamicImage {
     match max_dimension {
         Some(max_dim)
             if max_dim > 0 && (image.width() > max_dim || image.height() > max_dim) =>
         {
+            // 縦横比を維持しつつ最大辺を制限する。
             image.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
         }
         _ => image.clone(),

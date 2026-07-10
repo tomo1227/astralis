@@ -110,10 +110,12 @@ struct Args {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
+    // 検出パラメータの前提関係を先に検証する。
     if args.sigma_small >= args.sigma_large {
         return Err("sigma_small must be less than sigma_large".into());
     }
 
+    // 重い処理に入る前に、入力セットの条件を確認する。
     let paths = collect_images(&args.input_dir, args.max_images)?;
     if paths.len() < 2 {
         return Err("Need at least 2 images for stacking".into());
@@ -149,6 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reference_stars = detect_stars_for_stack(reference_image, &cfg);
     println!("[{}] {} reference stars", reference_index, reference_stars.len());
 
+    // 選択した基準フレームに対する空側の位置合わせ変換を推定する。
     let mut transforms = vec![SimilarityTransform::identity(); images.len()];
 
     let mut prior = SimilarityTransform::identity();
@@ -192,10 +195,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let metrics = estimate_frame_metrics(&images, &transforms, &reference_stars)
         .ok_or("Failed to compute frame metrics")?;
 
+    // 地上スタックは恒等変換を使い、地上物の安定性を保つ。
     let ground_transforms = vec![SimilarityTransform::identity(); images.len()];
     let ground_metrics = estimate_frame_metrics(&images, &ground_transforms, &reference_stars)
         .ok_or("Failed to compute ground frame metrics")?;
 
+    // 基準画像から空と地上を分離するマスクを作る。
     let ground_mask = detect_ground_mask_with_max_dimension(reference_image, args.max_dimension);
     if let Some(path) = &args.save_ground_mask {
         if let Some(parent) = Path::new(path).parent() {
@@ -207,6 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Saved ground mask to {}", path);
     }
 
+    // 空は星合わせ後にスタックする。
     let sky_stack = match args.stack_mode {
         StackMode::Average => stack_images_average(&images, &transforms),
         StackMode::SigmaClip => {
@@ -239,6 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     .ok_or("Sky stacking failed due to inconsistent inputs/mode parameters")?;
 
+    // 地上は星合わせなしでスタックする。
     let ground_stack = match args.ground_stack_mode {
         StackMode::Average => stack_images_average(&images, &ground_transforms),
         StackMode::SigmaClip => {
@@ -271,6 +278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     .ok_or("Ground stacking failed due to inconsistent inputs/mode parameters")?;
 
+    // マスク境界をフェザーしつつ空と地上の結果を合成する。
     let stacked = composite_sky_and_ground(&sky_stack, &ground_stack, &ground_mask, args.ground_feather)
         .ok_or("Failed compositing sky and ground")?;
 
@@ -287,6 +295,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn collect_images(dir: &str, max_images: usize) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    // 一般的な写真形式のみを対象にし、順序を安定化するためにソートする。
     let mut files = fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())

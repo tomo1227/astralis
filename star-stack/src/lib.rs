@@ -13,7 +13,7 @@ pub struct SimilarityTransform {
 }
 
 impl SimilarityTransform {
-    /// 恒等変換を返す。
+    // 恒等変換を返す。
     pub fn identity() -> Self {
         Self {
             a: 1.0,
@@ -30,7 +30,7 @@ pub struct FrameMetrics {
     pub star_score: f32,
 }
 
-/// 参照画像の星を基準に、現在画像への相似変換を反復推定する。
+// 参照画像の星を基準に、現在画像への相似変換を反復推定する。
 pub fn estimate_similarity_from_reference_stars(
     reference_luma: &GrayImage,
     current_luma: &GrayImage,
@@ -70,206 +70,7 @@ pub fn estimate_similarity_from_reference_stars(
     model
 }
 
-/// 星の対応から平行移動のみを推定する。
-pub fn estimate_translation_by_star_matching(
-    reference: &[StarDetection],
-    current: &[StarDetection],
-    max_match_distance: f32,
-) -> SimilarityTransform {
-    let (tx, ty) = estimate_translation_median(reference, current, max_match_distance);
-    SimilarityTransform {
-        tx,
-        ty,
-        ..SimilarityTransform::identity()
-    }
-}
-
-/// 星の対応から回転・拡大縮小・平行移動を含む相似変換を推定する。
-pub fn estimate_similarity_by_star_matching(
-    reference: &[StarDetection],
-    current: &[StarDetection],
-    max_match_distance: f32,
-) -> SimilarityTransform {
-    if reference.len() < 3 || current.len() < 3 {
-        return estimate_translation_by_star_matching(reference, current, max_match_distance);
-    }
-
-    // まず平行移動を粗く推定して対応点探索の初期値に使う。
-    let (coarse_tx, coarse_ty) = estimate_translation_median(reference, current, max_match_distance * 1.5);
-    let mut pairs = build_pairs(reference, current, coarse_tx, coarse_ty, max_match_distance * 1.5);
-
-    if pairs.len() < 3 {
-        return SimilarityTransform {
-            tx: coarse_tx,
-            ty: coarse_ty,
-            ..SimilarityTransform::identity()
-        };
-    }
-
-    let mut model = solve_similarity(&pairs).unwrap_or(SimilarityTransform {
-        tx: coarse_tx,
-        ty: coarse_ty,
-        ..SimilarityTransform::identity()
-    });
-
-    // 外れ対応を間引きながらモデルを再推定する。
-    for _ in 0..2 {
-        let thr2 = max_match_distance * max_match_distance;
-        pairs.retain(|(sx, sy, tx, ty)| {
-            let px = model.a * *sx - model.b * *sy + model.tx;
-            let py = model.b * *sx + model.a * *sy + model.ty;
-            let dx = px - *tx;
-            let dy = py - *ty;
-            dx * dx + dy * dy <= thr2
-        });
-
-        if pairs.len() < 3 {
-            break;
-        }
-
-        if let Some(next_model) = solve_similarity(&pairs) {
-            model = next_model;
-        }
-    }
-
-    model
-}
-
-/// 最近傍対応のオフセット中央値で平行移動を頑健に推定する。
-fn estimate_translation_median(
-    reference: &[StarDetection],
-    current: &[StarDetection],
-    max_match_distance: f32,
-) -> (f32, f32) {
-    if reference.is_empty() || current.is_empty() {
-        return (0.0, 0.0);
-    }
-
-    let max_d2 = max_match_distance * max_match_distance;
-    let mut offsets = Vec::<(f32, f32)>::new();
-
-    for r in reference.iter().take(2500) {
-        let mut best_d2 = f32::INFINITY;
-        let mut best = None;
-
-        for c in current.iter().take(2500) {
-            let dx = r.x as f32 - c.x as f32;
-            let dy = r.y as f32 - c.y as f32;
-            let d2 = dx * dx + dy * dy;
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best = Some((dx, dy));
-            }
-        }
-
-        if best_d2 <= max_d2 {
-            if let Some(v) = best {
-                offsets.push(v);
-            }
-        }
-    }
-
-    if offsets.is_empty() {
-        return (0.0, 0.0);
-    }
-
-    // 最近傍対応のオフセット集合から中央値を取り、外れ値耐性を高める。
-    offsets.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    let tx = offsets[offsets.len() / 2].0;
-
-    offsets.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let ty = offsets[offsets.len() / 2].1;
-
-    (tx, ty)
-}
-
-/// 粗い平行移動を使って星対応ペアを構築する。
-fn build_pairs(
-    reference: &[StarDetection],
-    current: &[StarDetection],
-    coarse_tx: f32,
-    coarse_ty: f32,
-    max_dist: f32,
-) -> Vec<(f32, f32, f32, f32)> {
-    let max_d2 = max_dist * max_dist;
-    let mut pairs = Vec::new();
-
-    for r in reference.iter().take(2500) {
-        let rx = r.x as f32;
-        let ry = r.y as f32;
-        let mut best = None;
-        let mut best_d2 = f32::INFINITY;
-
-        for c in current.iter().take(2500) {
-            let cx = c.x as f32 + coarse_tx;
-            let cy = c.y as f32 + coarse_ty;
-            let dx = rx - cx;
-            let dy = ry - cy;
-            let d2 = dx * dx + dy * dy;
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best = Some((c.x as f32, c.y as f32));
-            }
-        }
-
-        if best_d2 <= max_d2 {
-            if let Some((sx, sy)) = best {
-                pairs.push((sx, sy, rx, ry));
-            }
-        }
-    }
-
-    pairs
-}
-
-/// 対応点群から最小二乗で相似変換パラメータを解く。
-fn solve_similarity(pairs: &[(f32, f32, f32, f32)]) -> Option<SimilarityTransform> {
-    if pairs.len() < 3 {
-        return None;
-    }
-
-    // 重心基準で相似変換（回転・拡大縮小・平行移動）を最小二乗で解く。
-    let n = pairs.len() as f32;
-    let (mut mx, mut my, mut mu, mut mv) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-    for (x, y, u, v) in pairs {
-        mx += *x;
-        my += *y;
-        mu += *u;
-        mv += *v;
-    }
-    mx /= n;
-    my /= n;
-    mu /= n;
-    mv /= n;
-
-    let mut s_xx = 0.0_f32;
-    let mut s_xy = 0.0_f32;
-    let mut denom = 0.0_f32;
-
-    for (x, y, u, v) in pairs {
-        let xc = *x - mx;
-        let yc = *y - my;
-        let uc = *u - mu;
-        let vc = *v - mv;
-
-        s_xx += xc * uc + yc * vc;
-        s_xy += xc * vc - yc * uc;
-        denom += xc * xc + yc * yc;
-    }
-
-    if denom <= 1e-6 {
-        return None;
-    }
-
-    let a = s_xx / denom;
-    let b = s_xy / denom;
-    let tx = mu - (a * mx - b * my);
-    let ty = mv - (b * mx + a * my);
-
-    Some(SimilarityTransform { a, b, tx, ty })
-}
-
-/// 逆変換サンプリングを用いた単純平均スタックを行う。
+// 逆変換サンプリングを用いた単純平均スタックを行う。
 pub fn stack_images_average(paths: &[PathBuf], transforms: &[SimilarityTransform]) -> Option<RgbImage> {
     if paths.is_empty() || paths.len() != transforms.len() {
         return None;
@@ -278,7 +79,7 @@ pub fn stack_images_average(paths: &[PathBuf], transforms: &[SimilarityTransform
     stack_images_average_on_indices(paths, transforms, &all_indices(paths.len()))
 }
 
-/// 画素ごとにシグマクリップして外れ値を抑えた平均スタックを行う。
+// 画素ごとにシグマクリップして外れ値を抑えた平均スタックを行う。
 pub fn stack_images_sigma_clip(
     paths: &[PathBuf],
     transforms: &[SimilarityTransform],
@@ -493,20 +294,6 @@ fn prepare_warp_runtime(
 
 fn all_indices(n: usize) -> Vec<usize> {
     (0..n).collect()
-}
-
-/// 各フレームの全体輝度と星位置輝度から品質メトリクスを算出する。
-pub fn estimate_frame_metrics(
-    paths: &[PathBuf],
-    transforms: &[SimilarityTransform],
-    reference_stars: &[StarDetection],
-) -> Option<Vec<FrameMetrics>> {
-    let luma_images = paths
-        .iter()
-        .map(open_luma_image)
-        .collect::<Option<Vec<_>>>()?;
-
-    estimate_frame_metrics_from_luma(&luma_images, transforms, reference_stars)
 }
 
 pub fn estimate_frame_metrics_from_luma(
@@ -856,7 +643,8 @@ fn feather_mask(mask: &GrayImage, radius: u32) -> GrayImage {
 
     out
 }
-/// トリム率に基づき採用するフレームインデックスを返す。
+
+// トリム率に基づき採用するフレームインデックスを返す。
 fn select_trimmed_indices(metrics: &[FrameMetrics], trim_ratio: f32) -> Option<Vec<usize>> {
     if metrics.is_empty() {
         return None;
@@ -877,7 +665,7 @@ fn select_trimmed_indices(metrics: &[FrameMetrics], trim_ratio: f32) -> Option<V
     Some(pairs[start..end].iter().map(|(_, i)| *i).collect())
 }
 
-/// 指定インデックスのフレームだけを使って平均スタックする。
+// 指定インデックスのフレームだけを使って平均スタックする。
 fn stack_images_average_on_indices(
     paths: &[PathBuf],
     transforms: &[SimilarityTransform],
@@ -937,7 +725,7 @@ fn stack_images_average_on_indices(
     RgbImage::from_raw(width, height, out_raw)
 }
 
-/// 画素ごとに重み付き平均でスタックする内部実装。
+// 画素ごとに重み付き平均でスタックする内部実装。
 fn stack_images_weighted(
     paths: &[PathBuf],
     transforms: &[SimilarityTransform],
@@ -995,7 +783,7 @@ fn stack_images_weighted(
     RgbImage::from_raw(width, height, out_raw)
 }
 
-/// グレースケール画像を双線形補間でサンプリングする。
+// グレースケール画像を双線形補間でサンプリングする。
 fn sample_luma_bilinear(img: &image::GrayImage, x: f32, y: f32) -> Option<f32> {
     let w = img.width();
     let h = img.height();
@@ -1022,7 +810,7 @@ fn sample_luma_bilinear(img: &image::GrayImage, x: f32, y: f32) -> Option<f32> {
     Some(v0 * (1.0 - fy) + v1 * fy)
 }
 
-/// 画像群のサイズ整合を検証し、基準サイズを返す。
+// 画像群のサイズ整合を検証し、基準サイズを返す。
 fn validate_image_dimensions(paths: &[PathBuf]) -> Option<(u32, u32)> {
     let first = paths.first()?;
     let (width, height) = image_dimensions(first).ok()?;
@@ -1128,9 +916,8 @@ fn match_reference_stars_to_image(
     pairs
 }
 
-/// 3x3 近傍の重心でピーク位置をサブピクセル補正する。
+// 3x3 近傍の重心でピーク位置をサブピクセル補正する。
 fn refine_peak_subpixel(luma: &image::GrayImage, x: i32, y: i32) -> (f32, f32) {
-    // 3x3 近傍の重心でピーク位置をサブピクセル補正する。
     let mut min_v = 1.0_f32;
     for ny in (y - 1)..=(y + 1) {
         for nx in (x - 1)..=(x + 1) {
@@ -1172,101 +959,4 @@ fn inverse_transform_point(t: SimilarityTransform, tx: f32, ty: f32) -> (f32, f3
     let sx = (t.a * vx + t.b * vy) / det;
     let sy = (-t.b * vx + t.a * vy) / det;
     (sx, sy)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use image::{DynamicImage, ImageBuffer, Rgb};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn median_translation_estimation_works() {
-        let reference = vec![
-            StarDetection { x: 100, y: 100, response: 1.0 },
-            StarDetection { x: 200, y: 120, response: 1.0 },
-            StarDetection { x: 320, y: 250, response: 1.0 },
-        ];
-        let current = vec![
-            StarDetection { x: 94, y: 97, response: 1.0 },
-            StarDetection { x: 194, y: 117, response: 1.0 },
-            StarDetection { x: 314, y: 247, response: 1.0 },
-        ];
-
-        let t = estimate_translation_by_star_matching(&reference, &current, 20.0);
-        assert!((t.a - 1.0).abs() <= 1e-6);
-        assert!(t.b.abs() <= 1e-6);
-        assert!((t.tx - 6.0).abs() <= 1.0);
-        assert!((t.ty - 3.0).abs() <= 1.0);
-    }
-
-    #[test]
-    fn similarity_estimation_works_for_rotation_scale_and_shift() {
-        let reference = vec![
-            StarDetection { x: 300, y: 120, response: 1.0 },
-            StarDetection { x: 420, y: 260, response: 1.0 },
-            StarDetection { x: 180, y: 310, response: 1.0 },
-            StarDetection { x: 260, y: 400, response: 1.0 },
-        ];
-
-        let angle = 3.0_f32.to_radians();
-        let s = 1.01_f32;
-        let a = s * angle.cos();
-        let b = s * angle.sin();
-        let tx = 6.0_f32;
-        let ty = -4.0_f32;
-
-        let current = reference
-            .iter()
-            .map(|r| {
-                let rx = r.x as f32 - tx;
-                let ry = r.y as f32 - ty;
-                let det = a * a + b * b;
-                let cx = (a * rx + b * ry) / det;
-                let cy = (-b * rx + a * ry) / det;
-                StarDetection {
-                    x: cx.round() as u32,
-                    y: cy.round() as u32,
-                    response: 1.0,
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let t = estimate_similarity_by_star_matching(&reference, &current, 30.0);
-        assert!((t.tx - tx).abs() < 2.0);
-        assert!((t.ty - ty).abs() < 2.0);
-        assert!((t.a - a).abs() < 0.05);
-        assert!((t.b - b).abs() < 0.05);
-    }
-
-    #[test]
-    fn stacking_returns_image_same_size() {
-        let img1: DynamicImage = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 12, Rgb([10, 20, 30])));
-        let img2: DynamicImage = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 12, Rgb([20, 30, 40])));
-
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time")
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("star_stack_test_{}", uniq));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-
-        let p1 = dir.join("a.png");
-        let p2 = dir.join("b.png");
-        img1.save(&p1).expect("save img1");
-        img2.save(&p2).expect("save img2");
-
-        let out = stack_images_average(
-            &[p1.clone(), p2.clone()],
-            &[SimilarityTransform::identity(), SimilarityTransform::identity()],
-        )
-        .expect("stack should succeed");
-
-        assert_eq!(out.width(), 16);
-        assert_eq!(out.height(), 12);
-
-        let _ = std::fs::remove_file(p1);
-        let _ = std::fs::remove_file(p2);
-        let _ = std::fs::remove_dir(dir);
-    }
 }

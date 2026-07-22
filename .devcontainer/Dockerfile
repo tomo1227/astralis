@@ -1,4 +1,4 @@
-FROM rust:1.97.0-trixie
+FROM rust:1.97.1-trixie
 
 USER root
 ENV DEBIAN_FRONTEND=noninteractive
